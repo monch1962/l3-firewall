@@ -76,6 +76,13 @@ type Syncer struct {
 	// limiting" documentation finding, finally fixed).
 	policyMu   sync.Mutex
 	lastPolicy string
+	// lastApplied is the content the onUpdate callback last ACCEPTED, as
+	// opposed to lastPolicy, which is the last ATTEMPTED content (R61's
+	// dedupe key). They diverge exactly when a distinct policy failed to
+	// load; the divergence is the only evidence that the policy governing
+	// every packet is not the policy the cluster holds (R101). Guarded by
+	// policyMu.
+	lastApplied string
 
 	// reconnectDelay overrides watchReconnectDelay when non-zero. It is a
 	// field rather than only a constant so a test can drive many reconnect
@@ -624,6 +631,47 @@ func (s *Syncer) applyPolicy(policy string) bool {
 	return true
 }
 
+// markApplied records that the onUpdate callback ACCEPTED content. Only a
+// successful load moves this past lastPolicy, so lastApplied vs lastPolicy is
+// exactly "what the firewall is enforcing" vs "what the cluster last tried to
+// give it" (R101).
+func (s *Syncer) markApplied(policy string) {
+	s.policyMu.Lock()
+	s.lastApplied = policy
+	s.policyMu.Unlock()
+}
+
+// warnIfStale reports — once per warnThrottle window — that etcd holds a
+// policy the firewall is not enforcing, i.e. the content was attempted before
+// and the load FAILED.
+//
+// R61's dedupe (lastPolicy = last ATTEMPTED content) is what bounds recompiles
+// against a hostile stream, and it is load-bearing: it must not be relaxed to
+// "retry every resync", which would turn a 10 MB policy plus a watch-killing
+// peer into ten full compiles per second. What must not be lost is the
+// CONSEQUENCE. Without this, the first failure is logged once and then every
+// later resync reads the same content, dedupe-skips it, and emits only a
+// Debug-level "unchanged" trace at a log level nobody runs in production — so
+// a process enforcing the policy from BEFORE a failed emergency push is
+// indistinguishable from one that applied it (R40.4: a control that is not
+// what the deployment says must be observable).
+//
+// Throttled by a CONSTANT site key: the watch path reaches this once per
+// distinct event, and a stream of policies that all fail would otherwise put
+// one line per event back into the loop R99 just closed.
+func (s *Syncer) warnIfStale(policy string) {
+	s.policyMu.Lock()
+	stale := policy != s.lastApplied
+	s.policyMu.Unlock()
+	if !stale {
+		return
+	}
+	if s.warnLog.allow("running policy differs from etcd") {
+		slog.Warn("etcd: running policy is STALE — etcd holds a policy that was loaded and REJECTED, so the firewall is still enforcing the policy applied before it (the reject is logged above; this reports that the divergence persists). The reject is not retried: recompiling identical content is what R61 bounds",
+			"key", s.key, "rejected_policy_bytes", len(policy))
+	}
+}
+
 func (s *Syncer) loadCurrent(ctx context.Context) string {
 	if s == nil {
 		return ""
@@ -659,7 +707,18 @@ func (s *Syncer) loadCurrent(ctx context.Context) string {
 	// startup (R52 — the R51 watch-loop nil-shape guard applied to the
 	// initial-load path, which dereferenced resp.Kvs[0].Value unguarded).
 	if resp == nil || len(resp.Kvs) == 0 || resp.Kvs[0] == nil {
-		slog.Warn("etcd: initial Get response missing key/value, skipping")
+		// R101: throttled by the constant SITE key, like every sibling
+		// warning in this function. loadCurrent runs once per reconnect
+		// (watch, below), and "the policy key does not exist yet" is the
+		// ORDINARY state of a fresh deployment — so a watch that keeps
+		// terminating (hostile etcd, compaction, a flapping link) turned
+		// this into one line per reconnect, ~10/s at watchReconnectDelay,
+		// forever. R98/R99 swept this function and the event loop and left
+		// these two sites, which is the "audit every site after throttling
+		// one" rule they themselves record.
+		if s.warnLog.allow("initial Get response missing key/value") {
+			slog.Warn("etcd: initial Get response missing key/value, skipping (has the policy key been created?)", "key", s.key)
+		}
 		return ""
 	}
 	// Enforce policy size limit BEFORE converting the value to a string:
@@ -669,8 +728,15 @@ func (s *Syncer) loadCurrent(ctx context.Context) string {
 	// check-before-allocate doctrine; R42's readPolicyFile enforces the
 	// cap via fstat + LimitReader before the bytes ever reach memory).
 	if len(resp.Kvs[0].Value) > maxPolicySize {
-		slog.Warn("etcd: initial policy exceeds max size, skipping",
-			"key", s.key, "size", len(resp.Kvs[0].Value), "max", maxPolicySize)
+		// R101: same per-reconnect flood as above, and here the size is
+		// chosen by whoever owns the policy channel (a compromised etcd, or
+		// a MITM on a plaintext one). Constant site key — the `size`
+		// attribute is attacker-chosen, so keying on the rendered text would
+		// re-open the flood (R98).
+		if s.warnLog.allow("initial policy exceeds max size") {
+			slog.Warn("etcd: initial policy exceeds max size, skipping",
+				"key", s.key, "size", len(resp.Kvs[0].Value), "max", maxPolicySize)
+		}
 		return ""
 	}
 	policy := string(resp.Kvs[0].Value)
@@ -683,6 +749,10 @@ func (s *Syncer) loadCurrent(ctx context.Context) string {
 		// (behind --log-level=debug, but still operator-paced by the
 		// attacker). Throttled like the warnings: the first occurrence
 		// explains the state, repeats are suppressed.
+		// R101: "unchanged" is only the healthy reading. If the content was
+		// attempted and REJECTED, dedupe skips it forever and this is the
+		// only trace — so report the divergence, not just the skip.
+		s.warnIfStale(policy)
 		if s.warnLog.allow("initial policy unchanged") {
 			slog.Debug("etcd: initial policy unchanged, skipping", "key", s.key)
 		}
@@ -699,6 +769,7 @@ func (s *Syncer) loadCurrent(ctx context.Context) string {
 				"error", redact.Truncate(err.Error(), maxLogErrorText))
 		}
 	} else {
+		s.markApplied(policy)
 		slog.Info("etcd: loaded policy from", "key", s.key)
 	}
 	return policy
@@ -774,6 +845,10 @@ func (s *Syncer) watch(ctx context.Context) {
 					"error", redact.Truncate(err.Error(), maxLogErrorText))
 			}
 		} else {
+			// R101: record what is actually enforced, so a later resync can
+			// tell "same content, already applied" from "same content,
+			// rejected" (see warnIfStale).
+			s.markApplied(pendingPolicy)
 			slog.Info("etcd: policy applied", "key", s.key)
 		}
 		lastReload = time.Now()
@@ -931,6 +1006,9 @@ func (s *Syncer) watch(ctx context.Context) {
 					// identical events (the count dimension R58/R61 bounds
 					// for CPU also bounds for log volume).
 					if !s.applyPolicy(policy) {
+						// R101: same divergence report as the resync path — the
+						// per-event door onto the same state.
+						s.warnIfStale(policy)
 						if s.warnLog.allow("policy unchanged") {
 							slog.Debug("etcd: policy unchanged, skipping reload", "key", s.key)
 						}
