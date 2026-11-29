@@ -254,9 +254,27 @@ func buildClientConfig(cfg Config) (clientv3.Config, error) {
 // A schemeless target ("etcd-0:2379") carries no credential and is returned
 // verbatim: url.Parse would read "etcd-0" as a URI scheme, so the `://` test —
 // not the parsed scheme — is what decides whether there is a URL to parse.
+//
+// R100: that `://` test is only sound because the schemeless branch now
+// REFUSES any endpoint containing userinfo. R97 keyed the credential split on
+// `strings.Contains(ep, "://")`, so every spelling that carries userinfo
+// without that substring — //alice:secret@etcd-0:2379 (protocol-relative),
+// alice:secret@etcd-0:2379 (scheme dropped), https:/alice:secret@h:2379 (a
+// one-slash typo) — fell through to "verbatim" and was handed to clientv3 as
+// the dial target. That is the whole R97.1 exposure on a shape the guard did
+// not recognize: clientv3 authenticates only from Config.Username/Password, so
+// the credential was never presented (etcd auth silently off), the address is
+// not a host:port so the policy channel could never connect, and clientv3's own
+// retry logger printed the raw endpoint, credential included, in `target` and
+// in the dial error. Rather than invent dial semantics no endpoint parser
+// accepts, refuse it with the supported spelling — the R97 posture for a
+// configuration that can never work.
 func splitEndpointCredential(raw string) (endpoint, user, pass string, err error) {
 	ep := strings.TrimSpace(raw)
 	if !strings.Contains(ep, "://") {
+		if strings.Contains(ep, "@") {
+			return "", "", "", fmt.Errorf("etcd endpoint %q carries userinfo without a URL scheme: clientv3 never reads it (etcd authentication would be silently off), the address is not a host:port, and clientv3 prints the raw endpoint — credential included — in its logs; write it as https://user:password@host:2379, or give the credential-free host:port form", elideCredential(ep))
+		}
 		return ep, "", "", nil
 	}
 	u, perr := url.Parse(ep)
@@ -288,6 +306,23 @@ func splitEndpointCredential(raw string) (endpoint, user, pass string, err error
 		return "", "", "", fmt.Errorf("etcd endpoint %q has no host: it can never be dialled, so the policy channel would be silently dead (check for an unexpanded variable in the endpoint list)", u.String())
 	}
 	return u.String(), user, pass, nil
+}
+
+// elideCredential renders an endpoint for an error message with everything up
+// to (and including) the last '@' removed, so the secret half of userinfo is
+// never echoed while the host stays diagnosable (R100). The host is not a
+// secret — the plaintext-channel warning already names it — but the userinfo
+// prefix is, and an error string is the one place a refused credential would
+// otherwise be published in full.
+//
+// The LAST '@' is the userinfo separator, so a password that itself contains
+// '@' is still elided. An endpoint with no '@' cannot carry userinfo and is
+// not reached by this helper.
+func elideCredential(ep string) string {
+	if at := strings.LastIndex(ep, "@"); at >= 0 {
+		return "…@" + ep[at+1:]
+	}
+	return "…"
 }
 
 // isSocketEndpoint reports a unix-domain endpoint, whose address is a path and
