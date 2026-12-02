@@ -56,11 +56,60 @@ type PacketInfo struct {
 	Fragment       FragmentInfo        `json:"fragment"`
 	PacketSize     int                 `json:"packet_size"`
 	IPv6ExtHeaders []IPv6ExtHeaderType `json:"ipv6_ext_headers"`
+
+	// Encapsulated reports that this packet's payload is ANOTHER IP datagram
+	// (or an opaque tunnel transport) rather than an L4 header (R102).
+	//
+	// The firewall inspects the OUTER header at NFQUEUE, but the decapsulating
+	// host/router strips the carrier and processes the INNER packet: the port,
+	// flag, ICMP-type and state rules are all keyed on fields the outer header
+	// does not carry, so a carrier protocol was a fail-open wrapper — one
+	// prepended IPIP/GRE/6in4 header made a blocked port 22 SYN pass every
+	// L4-keyed deny rule (the R79/R80/R92 wrapper class, one plane out).
+	Encapsulated bool `json:"encapsulated"`
+	// OuterProtocol is the carrier protocol name whenever the packet is
+	// encapsulated ("IP-4", "IP-41", "IP-47", "IP-50", ...) — the name RULE 9's
+	// `blocked_protocols` matches, preserved from R92 so an operator's
+	// carrier blocklist keeps working when Protocol reports the inner L4
+	// (omitted on a plain packet, where Protocol IS the outer protocol).
+	OuterProtocol string `json:"outer_protocol,omitempty"`
+	// Encapsulation names the innermost carrier reached ("IPv4-in-IPv4",
+	// "IPv6-in-IP", "GRE", "ESP", "EtherIP", "IPComp", "L2TP"). Empty when the
+	// packet is not encapsulated — always emitted so the policy sees a defined
+	// value.
+	Encapsulation string `json:"encapsulation"`
+	// EncapsulationJudged reports whether the INNER packet's L4 header was
+	// read — Protocol/SrcPort/DstPort/TCPFlags/ICMPType/ICMPCode then describe
+	// the inner packet, which is what the destination processes, so the
+	// ordinary L4 rules judge it. False when the carrier is opaque (ESP,
+	// IPComp, EtherIP, L2TP), the inner header is truncated/malformed, the
+	// inner packet is itself a carrier beyond the nesting budget, or GRE
+	// carries routing fields/protocols this parser cannot resolve — the
+	// shipped policy denies that state fail-closed (RULE 11c).
+	EncapsulationJudged bool `json:"encapsulation_judged"`
+	// ExtChainUnresolved reports an IPv6 next-header chain that exceeded
+	// maxIPv6ChainHops without reaching an L4 terminator (R102). The chain
+	// walk is attacker-priced, so it is bounded; a chain past the budget has
+	// no L4 fields this parser reports, so the shipped policy denies it
+	// fail-closed (RULE 11d).
+	ExtChainUnresolved bool `json:"ext_chain_unresolved"`
 }
 
 // ParsePacket decodes a raw IP packet (IPv4 or IPv6) and returns parsed fields.
 // Returns an error if the packet is too short or cannot be decoded.
 func ParsePacket(raw []byte) (*PacketInfo, error) {
+	return parsePacketDepth(raw, 0)
+}
+
+// parsePacketDepth is ParsePacket with an encapsulation-nesting depth.
+//
+// depth > 0 means the call is judging an INNER packet carried by a tunnel
+// protocol (R102). The budget bounds both the attacker-controlled work and the
+// recursion: past maxEncapsulationDepth the inner packet is reported as
+// encapsulated-but-unjudged, which the shipped policy denies fail-closed
+// (RULE 11c) — the same posture RULE 11b takes for an L4 header that is not on
+// the wire.
+func parsePacketDepth(raw []byte, depth int) (*PacketInfo, error) {
 	if len(raw) < 1 {
 		return nil, fmt.Errorf("packet too short: %d bytes", len(raw))
 	}
@@ -70,20 +119,33 @@ func ParsePacket(raw []byte) (*PacketInfo, error) {
 
 	switch version {
 	case 4:
-		return parseIPv4Packet(raw)
+		return parseIPv4PacketDepth(raw, depth)
 	case 6:
-		return parseIPv6Packet(raw)
+		return parseIPv6PacketDepth(raw, depth)
 	default:
 		return nil, fmt.Errorf("unsupported IP version: %d", version)
 	}
 }
 
-func parseIPv4Packet(raw []byte) (*PacketInfo, error) {
+func parseIPv4PacketDepth(raw []byte, depth int) (*PacketInfo, error) {
 	if len(raw) < 20 {
 		return nil, fmt.Errorf("IPv4 packet too short: %d bytes", len(raw))
 	}
 
-	packet := gopacket.NewPacket(raw, layers.LayerTypeIPv4, gopacket.Default)
+	// Decode ONLY the IP header with gopacket (R102). gopacket recursively
+	// decodes whatever the protocol number points at, so handing it the whole
+	// packet let an attacker choose how much work this parser does: a
+	// 3000-deep IPv4-in-IPv4 nest measured 580 us per packet (vs 1 us baseline)
+	// purely inside gopacket's decoder, on the NFQUEUE receive goroutine. Every
+	// field we take from the layer (addresses, protocol, IHL, fragment
+	// offset/flags) lives in the header; the L4 fields were already read from
+	// the raw bytes below (R79/R80 doctrine). The slice length is IHL*4 so a
+	// legitimate packet carrying IP options still decodes.
+	hdrLen := int(raw[0]&0x0f) * 4
+	if hdrLen < ipv4HeaderLen || hdrLen > len(raw) {
+		hdrLen = ipv4HeaderLen
+	}
+	packet := gopacket.NewPacket(raw[:hdrLen], layers.LayerTypeIPv4, gopacket.Default)
 	if packet == nil {
 		return nil, fmt.Errorf("failed to decode IPv4 packet")
 	}
@@ -104,7 +166,7 @@ func parseIPv4Packet(raw []byte) (*PacketInfo, error) {
 		DstMAC:     dstMAC,
 		SrcIP:      ipv4.SrcIP.String(),
 		DstIP:      ipv4.DstIP.String(),
-		PacketSize: len(packet.Data()),
+		PacketSize: len(raw),
 		Fragment: FragmentInfo{
 			IsFragment:    ipv4.FragOffset > 0 || ipv4.Flags&layers.IPv4MoreFragments != 0,
 			MoreFragments: ipv4.Flags&layers.IPv4MoreFragments != 0,
@@ -159,7 +221,7 @@ func parseIPv4Packet(raw []byte) (*PacketInfo, error) {
 	// HopByHop/Routing/DestOpt chain, so AH is the only hop to walk here (the
 	// IPv6 walk in walkIPv6HeaderChain handles the same header inside a chain).
 	l4Off, proto := skipAuthHeaders(raw, l4Off, ipv4.Protocol)
-	populateL4FromBytes(info, raw, l4Off, proto)
+	populateL4FromBytes(info, raw, l4Off, proto, depth)
 	return info, nil
 }
 
@@ -212,6 +274,62 @@ const (
 	protoShim6    layers.IPProtocol = 140 // RFC 5533
 )
 
+// maxEncapsulationDepth bounds how many nested carriers are judged (R102).
+//
+// Each level costs one header decode, so the budget is what keeps a nested
+// tunnel from becoming an attacker-priced parse (measured pre-fix: a
+// 3000-deep IPIP nest cost 580 us per packet inside gopacket's recursive
+// decoder). Four levels covers every real deployment (IPIP inside GRE inside
+// ... is already exotic); deeper nesting is reported encapsulated-but-unjudged
+// and the shipped policy denies it fail-closed.
+const maxEncapsulationDepth = 4
+
+// maxIPv6ChainHops bounds the IPv6 next-header walk (R102). RFC 8200 expects
+// each extension header at most once, and a realistic chain (HopByHop,
+// Destination, Fragment, AH, Mobility/HIP/Shim6) is under ten hops. gopacket
+// decodes every hop eagerly, so an unbounded chain was an attacker-priced parse
+// (measured pre-fix: 4.29 ms for one 8000-hop packet, 2380x the baseline).
+// Past the budget the chain is reported unresolved and the shipped policy
+// denies it fail-closed (RULE 11d).
+const maxIPv6ChainHops = 16
+
+// maxReportedExtHeaders caps the informational extension-header name list
+// (R102). Nothing in the policy reads it, and a per-hop string append is pure
+// allocation on a per-packet path, so the list reports the first few hops.
+const maxReportedExtHeaders = 8
+
+// encapsulationCarriers maps an IP protocol number to the carrier name for
+// protocols whose payload is ANOTHER IP datagram, or a tunnel transport this
+// parser cannot read (R102).
+//
+// A carrier is a wrapper that hides the L4 header the way R79's IPv6 extension
+// headers and R80's IP fragments did: the firewall sees only the outer header
+// (protocol "IP-4", ports 0, flags false — every L4-keyed rule inert) while the
+// decapsulating host strips the carrier and processes the inner segment. The
+// set is enumerated rather than inferred because "unknown protocol number 41"
+// was exactly what made the gap invisible (R92's lesson: the SET is the attack
+// surface).
+var encapsulationCarriers = map[layers.IPProtocol]string{
+	layers.IPProtocolIPv4:  "IPv4-in-IPv4", // RFC 2003 (IPIP)
+	layers.IPProtocol(41):  "IPv6-in-IP",   // 6in4 (RFC 4213) / IPv6-in-IPv6 (RFC 2473)
+	layers.IPProtocolGRE:   "GRE",          // RFC 2784/2890, PPTP (RFC 2637)
+	layers.IPProtocolESP:   "ESP",          // RFC 4303 — encrypted, uninspectable
+	layers.IPProtocol(108): "IPComp",       // RFC 3173 — compressed, uninspectable
+	layers.IPProtocol(97):  "EtherIP",      // RFC 3378 — carries an Ethernet frame
+	layers.IPProtocol(115): "L2TP",         // RFC 3931 — carries a PPP session
+}
+
+// GRE header flags (RFC 2784 §2.1, RFC 2890 §2).
+const (
+	greChecksumPresent = 0x8000 // C: checksum + reserved (4 bytes)
+	greRoutingPresent  = 0x4000 // R: source route entries (variable length)
+	greKeyPresent      = 0x2000 // K: key (4 bytes)
+	greSeqPresent      = 0x1000 // S: sequence number (4 bytes)
+	greVersionMask     = 0x0007
+	greProtoIPv4       = 0x0800
+	greProtoIPv6       = 0x86DD
+)
+
 // extHeader is one extension-header shape: its policy-facing name and the rule
 // that turns its second byte (Hdr Ext Len / AH Payload Len) into a total size.
 type extHeader struct {
@@ -255,8 +373,14 @@ type ipv6HeaderChain struct {
 	// extension-only chain). Without an L4 header there are no ports, flags or
 	// ICMP type/code to report.
 	L4Offset int
-	// ExtHeaders names every extension header traversed, outermost first.
+	// ExtHeaders names the extension headers traversed, outermost first, up to
+	// maxReportedExtHeaders (R102 — the list is informational and the policy
+	// never reads it, so its growth must not be attacker-priced).
 	ExtHeaders []IPv6ExtHeaderType
+	// Unresolved reports that the chain exceeded maxIPv6ChainHops without
+	// reaching an L4 terminator (R102). No L4 header can then be reported, so
+	// the shipped policy denies the packet fail-closed (RULE 11d).
+	Unresolved bool
 	// Fragment reports the fragment header state (zero value when the chain
 	// carried no fragment header).
 	Fragment FragmentInfo
@@ -298,6 +422,7 @@ func walkIPv6HeaderChain(raw []byte, first layers.IPProtocol) ipv6HeaderChain {
 	chain := ipv6HeaderChain{L4Proto: first, L4Offset: -1, ExtHeaders: []IPv6ExtHeaderType{}}
 	proto := first
 	off := ipv6HeaderLen
+	hops := 0
 
 	for {
 		ext, ok := extHeaderTypes[proto]
@@ -312,6 +437,16 @@ func walkIPv6HeaderChain(raw []byte, first layers.IPProtocol) ipv6HeaderChain {
 			chain.L4Offset = off
 			return chain
 		}
+		// R102: the hop budget. Every hop is work an attacker chooses, so a
+		// chain that does not terminate within the budget is reported
+		// unresolved (no L4 fields) and the policy fails closed. Withholding
+		// the offset is deliberate: there is no trustworthy L4 offset.
+		if hops >= maxIPv6ChainHops {
+			chain.L4Proto = proto
+			chain.Unresolved = true
+			return chain
+		}
+		hops++
 		if off >= len(raw) {
 			// Truncated chain: the declared extension header is not on the
 			// wire, so neither this firewall nor the destination can process
@@ -319,7 +454,9 @@ func walkIPv6HeaderChain(raw []byte, first layers.IPProtocol) ipv6HeaderChain {
 			chain.L4Proto = proto
 			return chain
 		}
-		chain.ExtHeaders = append(chain.ExtHeaders, IPv6ExtHeaderType(ext.name))
+		if len(chain.ExtHeaders) < maxReportedExtHeaders {
+			chain.ExtHeaders = append(chain.ExtHeaders, IPv6ExtHeaderType(ext.name))
+		}
 
 		next := layers.IPProtocol(raw[off])
 		if proto == layers.IPProtocolIPv6Fragment {
@@ -374,7 +511,7 @@ func walkIPv6HeaderChain(raw []byte, first layers.IPProtocol) ipv6HeaderChain {
 // packet no L4-keyed rule can judge (R80: the RFC 1858 tiny-fragment evasion —
 // the destination still reassembles and processes the segment). Partial fields
 // are never reported: an incomplete header yields zeros, not invented ports.
-func populateL4FromBytes(info *PacketInfo, raw []byte, off int, proto layers.IPProtocol) {
+func populateL4FromBytes(info *PacketInfo, raw []byte, off int, proto layers.IPProtocol, depth int) {
 	info.Protocol = protocolName(proto)
 	if off < 0 {
 		// No L4 header is on the wire at all (non-first fragment, or a
@@ -417,7 +554,128 @@ func populateL4FromBytes(info *PacketInfo, raw []byte, off int, proto layers.IPP
 		t, c := raw[off], raw[off+1]
 		info.ICMPType = &t
 		info.ICMPCode = &c
+
+	default:
+		// R102: carrier protocols. The payload is another IP datagram (or an
+		// opaque tunnel transport) rather than an L4 header, so the ordinary
+		// rules have no fields to key on. Report the carrier and, where the
+		// inner packet is in the clear, judge ITS L4 header — the bytes the
+		// decapsulating host acts on.
+		if name, ok := encapsulationCarriers[proto]; ok {
+			info.Encapsulated = true
+			info.Encapsulation = name
+			info.OuterProtocol = info.Protocol
+			info.EncapsulationJudged = judgeEncapsulatedInner(info, raw, off, proto, depth)
+			if !info.EncapsulationJudged {
+				// Nothing inner was resolved: Protocol keeps the carrier name
+				// (RULE 9 blocklists a carrier by name) and no L4 field is
+				// fabricated.
+				info.Protocol = protocolName(proto)
+			}
+		}
 	}
+}
+
+// judgeEncapsulatedInner reads ONE level of the inner packet carried by proto
+// at off and fills info's L4 fields from it (R102). It reports whether the
+// inner L4 shape was resolved.
+//
+// Returning false is the honest "the policy cannot judge this" answer: the
+// carrier is opaque (ESP/IPComp/EtherIP/L2TP), the inner header is truncated or
+// malformed, the nesting budget is exhausted, or GRE carries routing fields
+// whose length is variable. The shipped policy denies that state fail-closed.
+func judgeEncapsulatedInner(info *PacketInfo, raw []byte, off int, proto layers.IPProtocol, depth int) bool {
+	if off < 0 || off >= len(raw) || depth >= maxEncapsulationDepth {
+		return false
+	}
+	switch proto {
+	case layers.IPProtocolIPv4, layers.IPProtocol(41):
+		inner, err := parsePacketDepth(raw[off:], depth+1)
+		if err != nil || inner == nil {
+			return false
+		}
+		return mergeInnerPacket(info, inner)
+	case layers.IPProtocolGRE:
+		return judgeGREInner(info, raw[off:], depth)
+	}
+	return false
+}
+
+// judgeGREInner walks the GRE header (RFC 2784 §2.1, RFC 2890 §2) to the inner
+// packet and judges it. GRE's optional fields are length-prefixed by flags this
+// parser must honour exactly — reading the inner header at a fixed offset would
+// report ports from the key/sequence bytes (the R92 authHeaderLen lesson:
+// a wrong length formula FABRICATES fields rather than zeroing them).
+func judgeGREInner(info *PacketInfo, b []byte, depth int) bool {
+	if len(b) < 4 {
+		return false
+	}
+	flags := binary.BigEndian.Uint16(b[0:2])
+	protoType := binary.BigEndian.Uint16(b[2:4])
+	// A source-routed GRE header (R bit) carries a variable number of SREs;
+	// the inner header cannot be located without parsing them, so report
+	// unjudged rather than guess.
+	if flags&greRoutingPresent != 0 {
+		return false
+	}
+	hlen := 4
+	switch flags & greVersionMask {
+	case 0: // GRE v0 (RFC 2784/2890)
+		if flags&greChecksumPresent != 0 {
+			hlen += 4
+		}
+		if flags&greKeyPresent != 0 {
+			hlen += 4
+		}
+		if flags&greSeqPresent != 0 {
+			hlen += 4
+		}
+	case 1: // PPTP GRE (RFC 2637): payload length + call ID
+		hlen = 8
+	default:
+		return false
+	}
+	if hlen >= len(b) {
+		return false
+	}
+	switch protoType {
+	case greProtoIPv4, greProtoIPv6:
+		inner, err := parsePacketDepth(b[hlen:], depth+1)
+		if err != nil || inner == nil {
+			return false
+		}
+		return mergeInnerPacket(info, inner)
+	}
+	return false
+}
+
+// mergeInnerPacket copies the inner packet's policy-facing fields onto the
+// outer PacketInfo and reports whether the inner L4 shape was resolved (R102).
+//
+// A judged inner packet reports the protocol/ports/flags/ICMP type the
+// destination will process, so every L4-keyed rule applies to the traffic that
+// actually arrives. An inner packet that is itself a carrier propagates the
+// innermost carrier name and its judgement. Incompleteness facts (a tiny inner
+// fragment, an unresolved inner IPv6 chain) are OR-ed onto the outer packet so
+// the existing fail-closed rules still see them.
+func mergeInnerPacket(info *PacketInfo, inner *PacketInfo) bool {
+	info.Protocol = inner.Protocol
+	info.SrcPort = inner.SrcPort
+	info.DstPort = inner.DstPort
+	info.TCPFlags = inner.TCPFlags
+	info.ICMPType = inner.ICMPType
+	info.ICMPCode = inner.ICMPCode
+	if inner.Fragment.L4Incomplete {
+		info.Fragment.L4Incomplete = true
+	}
+	if inner.ExtChainUnresolved {
+		info.ExtChainUnresolved = true
+	}
+	if inner.Encapsulated {
+		info.Encapsulation = inner.Encapsulation
+		return inner.EncapsulationJudged
+	}
+	return true
 }
 
 // protocolName maps an IP protocol number to the policy-facing protocol name
@@ -440,12 +698,20 @@ func protocolName(proto layers.IPProtocol) string {
 	}
 }
 
-func parseIPv6Packet(raw []byte) (*PacketInfo, error) {
+func parseIPv6PacketDepth(raw []byte, depth int) (*PacketInfo, error) {
 	if len(raw) < 40 {
 		return nil, fmt.Errorf("IPv6 packet too short: %d bytes", len(raw))
 	}
 
-	packet := gopacket.NewPacket(raw, layers.LayerTypeIPv6, gopacket.Default)
+	// Decode ONLY the fixed 40-byte header with gopacket (R102). gopacket
+	// decodes every extension header behind an IPv6 packet eagerly, so handing
+	// it the whole packet let an attacker choose this parser's cost: an
+	// 8000-hop chain measured 4.29 ms per packet (2380x the 1.8 us baseline)
+	// entirely inside NewPacket, on the NFQUEUE receive goroutine. The header
+	// alone carries every field taken from the layer (addresses, next header);
+	// the chain itself is walked below from the raw bytes, which is also what
+	// R79 established as the only trustworthy source for it.
+	packet := gopacket.NewPacket(raw[:ipv6HeaderLen], layers.LayerTypeIPv6, gopacket.Default)
 	if packet == nil {
 		return nil, fmt.Errorf("failed to decode IPv6 packet")
 	}
@@ -468,16 +734,17 @@ func parseIPv6Packet(raw []byte) (*PacketInfo, error) {
 	srcMAC, dstMAC := extractMAC(packet)
 
 	info := &PacketInfo{
-		SrcMAC:         srcMAC,
-		DstMAC:         dstMAC,
-		SrcIP:          ipv6.SrcIP.String(),
-		DstIP:          ipv6.DstIP.String(),
-		PacketSize:     len(packet.Data()),
-		IPv6ExtHeaders: chain.ExtHeaders,
-		Fragment:       chain.Fragment,
+		SrcMAC:             srcMAC,
+		DstMAC:             dstMAC,
+		SrcIP:              ipv6.SrcIP.String(),
+		DstIP:              ipv6.DstIP.String(),
+		PacketSize:         len(raw),
+		IPv6ExtHeaders:     chain.ExtHeaders,
+		Fragment:           chain.Fragment,
+		ExtChainUnresolved: chain.Unresolved,
 	}
 
-	populateL4FromBytes(info, raw, chain.L4Offset, chain.L4Proto)
+	populateL4FromBytes(info, raw, chain.L4Offset, chain.L4Proto, depth)
 	return info, nil
 }
 

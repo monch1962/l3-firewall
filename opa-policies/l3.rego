@@ -68,6 +68,7 @@ enable_port_scan := true
 enable_syn_flood := true
 enable_stateful := true
 enable_fragment := false                     # Off by default; enable if fragmentation is not expected
+enable_encapsulation := false                # Off by default; opaque tunnels (ESP/IPComp/EtherIP/L2TP) and unjudgeable inner packets are DENIED — enable only if such tunnels are expected
 enable_ingress_egress := true
 
 # Port scan detection
@@ -252,8 +253,18 @@ deny_reasons contains "connection state violation: RST to non-existent flow" if 
 # =============================================================================
 
 deny_blocked_protocol if { blocked_protocols[input.packet.protocol] }
+# R102: an ENCAPSULATED packet reports the inner L4 in `protocol` (so the port,
+# flag and ICMP rules judge what the destination will process), while the
+# CARRIER name moves to `outer_protocol`. A carrier blocklist entry — e.g.
+# {"IP-47"} to forbid GRE outright — must keep matching, so the carrier name is
+# checked too. Both spellings of "block this protocol" work.
+deny_blocked_protocol if {
+    outer := object.get(input.packet, "outer_protocol", "")
+    outer != ""
+    blocked_protocols[outer]
+}
 allow := false if { deny_blocked_protocol }
-deny_reasons contains sprintf("blocked protocol %v", [input.packet.protocol]) if { deny_blocked_protocol }
+deny_reasons contains sprintf("blocked protocol %v", [object.get(input.packet, "outer_protocol", input.packet.protocol)]) if { deny_blocked_protocol }
 
 # =============================================================================
 # RULE 10: Traffic Rate Limit — per-IP packets/sec budget
@@ -307,6 +318,56 @@ deny_incomplete_fragment if {
 
 allow := false if { deny_incomplete_fragment }
 deny_reasons contains "uninspectable fragment: incomplete L4 header (RFC 1858 tiny fragment)" if { deny_incomplete_fragment }
+
+# =============================================================================
+# RULE 11c: Uninspectable encapsulation — carrier present, inner L4 not judged
+# =============================================================================
+
+# A carrier protocol (IPIP, 6in4/IPv6-in-IPv6, GRE, ESP, IPComp, EtherIP, L2TP)
+# carries ANOTHER packet rather than an L4 header. internal/packet judges ONE
+# level of the inner packet where it is in the clear (R102): the inner protocol,
+# ports, flags and ICMP type then populate input.packet and the ordinary L4 rules
+# judge exactly what the decapsulating host will process. What CANNOT be judged
+# is reported as encapsulated=true with encapsulation_judged=false:
+#
+#   * opaque transports — ESP (encrypted), IPComp (compressed), EtherIP/L2TP
+#     (frame/session payloads);
+#   * an inner header that is truncated, malformed, itself a carrier past the
+#     nesting budget, or a GRE header with source-routing entries.
+#
+# Pre-R102 every one of these was reported as "IP-<n>" with ports 0 and allowed
+# by default: ONE prepended IPIP/GRE header made a blocked-port SYN pass every
+# L4-keyed deny rule while the destination decapsulated and delivered it
+# (measured: the same SYN to port 22 blocked bare, allowed behind IPIP). Denying
+# here is the same fail-closed doctrine as RULE 11b, and the knob makes the
+# choice explicit: an operator running IPsec/tunnels sets
+# enable_encapsulation := true, accepting that those bytes are not inspected.
+deny_uninspectable_encapsulation if {
+    enable_encapsulation == false
+    input.packet.encapsulated == true
+    input.packet.encapsulation_judged != true
+}
+
+allow := false if { deny_uninspectable_encapsulation }
+deny_reasons contains sprintf("uninspectable encapsulation: %v (inner L4 not judged)", [input.packet.encapsulation]) if { deny_uninspectable_encapsulation }
+
+# =============================================================================
+# RULE 11d: Unresolved IPv6 extension-header chain (R102)
+# =============================================================================
+
+# internal/packet bounds the next-header walk (maxIPv6ChainHops) because every
+# hop is work the sender chooses — gopacket used to decode each one eagerly, and
+# an 8000-hop packet measured 4.29 ms per parse on the NFQUEUE receive goroutine
+# (2380x the baseline: a header-chain flood is an outage, the R58/R96 shape). A
+# chain past the budget resolves to no trustworthy L4 offset, so no port, flag
+# or ICMP rule can judge the packet; it is denied fail-closed, deliberately NOT
+# gated on a knob (an attacker chooses the chain length, not the operator).
+deny_unresolved_ext_chain if {
+    input.packet.ext_chain_unresolved == true
+}
+
+allow := false if { deny_unresolved_ext_chain }
+deny_reasons contains "unresolved IPv6 extension-header chain: exceeds the hop budget, no L4 header judged" if { deny_unresolved_ext_chain }
 
 # =============================================================================
 # RULE 12: Source Port Filtering — block traffic from specific source ports

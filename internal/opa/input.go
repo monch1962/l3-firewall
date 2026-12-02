@@ -20,6 +20,20 @@ type PacketInfo struct {
 	ICMPCode   *uint8              `json:"icmp_code"`
 	Fragment   packet.FragmentInfo `json:"fragment"`
 	PacketSize int                 `json:"packet_size"`
+
+	// R102 encapsulation plane. Encapsulated/EncapsulationJudged are always
+	// emitted (a Rego rule comparing an absent key is undefined, not false, so
+	// an omitted field would silently disable the rule it gates). Protocol
+	// above carries the inner L4 when the inner packet was judged;
+	// OuterProtocol preserves the carrier name RULE 9's blocked_protocols
+	// matches.
+	Encapsulated        bool   `json:"encapsulated"`
+	Encapsulation       string `json:"encapsulation"`
+	OuterProtocol       string `json:"outer_protocol,omitempty"`
+	EncapsulationJudged bool   `json:"encapsulation_judged"`
+	// ExtChainUnresolved reports an IPv6 next-header chain past the walk
+	// budget: no L4 fields were resolved, so RULE 11d denies fail-closed.
+	ExtChainUnresolved bool `json:"ext_chain_unresolved"`
 }
 
 // ConnectionInfo holds connection tracking state for OPA input.
@@ -90,6 +104,12 @@ func BuildInput(pi *packet.PacketInfo, pps, bps float64, established bool, tcpSt
 			ICMPCode:   pi.ICMPCode,
 			Fragment:   pi.Fragment,
 			PacketSize: pi.PacketSize,
+
+			Encapsulated:        pi.Encapsulated,
+			Encapsulation:       pi.Encapsulation,
+			OuterProtocol:       pi.OuterProtocol,
+			EncapsulationJudged: pi.EncapsulationJudged,
+			ExtChainUnresolved:  pi.ExtChainUnresolved,
 		},
 		Connection: ConnectionInfo{
 			Established:   established,

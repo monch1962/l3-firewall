@@ -666,3 +666,114 @@ test_icmpv4_flood_still_blocked_r81 if {
         with input.rate as {"src_ip_pps": 200}
         with input.packet as {"protocol": "ICMP", "src_ip": "10.0.0.1", "dst_ip": "10.0.0.2", "icmp_type": 0, "icmp_code": 0}
 }
+
+# =============================================================================
+# RULE 11c/11d: ENCAPSULATION PLANE — R102
+# =============================================================================
+# One prepended carrier header (IPIP/GRE/6in4/ESP/...) used to hide the L4
+# header from every rule: input.packet was reported as "IP-4" with dst_port 0,
+# so a blocked-port SYN passed. internal/packet now judges one level of the
+# inner packet where it is in the clear (protocol/ports/flags then describe the
+# INNER packet the destination processes) and reports what it could not judge.
+
+# A judged inner packet is judged by the ORDINARY rules — the port block applies
+# to the inner port, which is what the decapsulating host delivers.
+test_encapsulated_inner_blocked_port_blocked if {
+    not allow with input.packet as {
+        "protocol": "TCP", "dst_port": 22, "src_port": 40000,
+        "outer_protocol": "IP-4", "encapsulated": true,
+        "encapsulation": "IPv4-in-IPv4", "encapsulation_judged": true,
+        "tcp_flags": {"syn": true, "ack": false},
+    }
+}
+test_encapsulated_inner_blocked_port_reason if {
+    deny_reason == "blocked port 22 (TCP)" with input.packet as {
+        "protocol": "TCP", "dst_port": 22, "src_port": 40000,
+        "outer_protocol": "IP-4", "encapsulated": true,
+        "encapsulation": "IPv4-in-IPv4", "encapsulation_judged": true,
+        "tcp_flags": {"syn": true, "ack": false},
+    }
+}
+# False-block guard: a judged inner flow to a benign port keeps flowing.
+test_encapsulated_inner_benign_port_allowed if {
+    allow with input.packet as {
+        "protocol": "TCP", "dst_port": 443, "src_port": 40000,
+        "outer_protocol": "IP-4", "encapsulated": true,
+        "encapsulation": "IPv4-in-IPv4", "encapsulation_judged": true,
+        "tcp_flags": {"syn": true, "ack": false},
+    }
+}
+
+# An OPAQUE carrier (ESP encrypted, EtherIP/L2TP frame payload, or an inner
+# header the parser could not resolve) cannot be judged by any L4 rule and is
+# denied fail-closed by default.
+test_opaque_encapsulation_blocked if {
+    not allow with input.packet as {
+        "protocol": "IP-50", "dst_port": 0,
+        "outer_protocol": "IP-50", "encapsulated": true,
+        "encapsulation": "ESP", "encapsulation_judged": false,
+    }
+}
+test_opaque_encapsulation_reason if {
+    deny_reason == "uninspectable encapsulation: ESP (inner L4 not judged)" with input.packet as {
+        "protocol": "IP-50", "dst_port": 0,
+        "outer_protocol": "IP-50", "encapsulated": true,
+        "encapsulation": "ESP", "encapsulation_judged": false,
+    }
+}
+# The knob is the operator's explicit acceptance that those bytes are not
+# inspected — it must actually restore the pre-R102 behaviour when set.
+test_opaque_encapsulation_allowed_when_enabled if {
+    allow with enable_encapsulation as true
+        with input.packet as {
+            "protocol": "IP-50", "dst_port": 0,
+            "outer_protocol": "IP-50", "encapsulated": true,
+            "encapsulation": "ESP", "encapsulation_judged": false,
+        }
+}
+# A plain packet (fields present and false) must not trip either rule.
+test_plain_packet_not_affected_by_encapsulation_rule if {
+    allow with input.packet as {
+        "protocol": "TCP", "dst_port": 443,
+        "encapsulated": false, "encapsulation": "",
+        "encapsulation_judged": false, "ext_chain_unresolved": false,
+    }
+}
+
+# R92's contract survives: the CARRIER name is still blockable by name, even
+# though `protocol` now reports the inner L4.
+test_carrier_blocklist_matches_outer_protocol if {
+    not allow with blocked_protocols as {"IP-47"}
+        with input.packet as {
+            "protocol": "TCP", "dst_port": 443, "src_port": 40000,
+            "outer_protocol": "IP-47", "encapsulated": true,
+            "encapsulation": "GRE", "encapsulation_judged": true,
+            "tcp_flags": {"syn": true, "ack": false},
+        }
+}
+test_carrier_blocklist_reason_names_the_carrier if {
+    deny_reason == "blocked protocol IP-47" with blocked_protocols as {"IP-47"}
+        with input.packet as {
+            "protocol": "TCP", "dst_port": 443, "src_port": 40000,
+            "outer_protocol": "IP-47", "encapsulated": true,
+            "encapsulation": "GRE", "encapsulation_judged": true,
+            "tcp_flags": {"syn": true, "ack": false},
+        }
+}
+
+# RULE 11d: a next-header chain past the hop budget resolves to no L4 fields and
+# is denied fail-closed, with no knob (the attacker chooses the chain length).
+test_unresolved_ext_chain_blocked if {
+    not allow with input.packet as {
+        "protocol": "IP-0", "dst_port": 0,
+        "encapsulated": false, "encapsulation": "",
+        "encapsulation_judged": false, "ext_chain_unresolved": true,
+    }
+}
+test_unresolved_ext_chain_reason if {
+    deny_reason == "unresolved IPv6 extension-header chain: exceeds the hop budget, no L4 header judged" with input.packet as {
+        "protocol": "IP-0", "dst_port": 0,
+        "encapsulated": false, "encapsulation": "",
+        "encapsulation_judged": false, "ext_chain_unresolved": true,
+    }
+}

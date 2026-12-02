@@ -242,22 +242,28 @@ func TestAttack_TruncatedAuthHeaderIsNotFabricated(t *testing.T) {
 	})
 }
 
-// TestAttack_EncapsulatedProtocolsAreNameableByPolicy documents and pins the
-// remaining blind spot: a header that NULLS the L4 layer without a walkable
-// length field (ESP is encrypted; IPIP/GRE/EtherIP carry an inner packet) is
-// reported as "IP-<n>", which is exactly what RULE 9's blocked_protocols
-// matches. The control exists — this test exists so a future change cannot
-// silently rename these to something an operator's blocklist does not cover.
+// TestAttack_EncapsulatedProtocolsAreNameableByPolicy pins the contract R92
+// established and R102 had to extend: the CARRIER protocol name a policy
+// blocklist keys on must never disappear.
+//
+// R102 made the inner L4 visible (one prepended IPIP/GRE header used to hide a
+// blocked-port SYN from every rule), so `Protocol` now reports the inner L4 when
+// it was judged. The carrier name moved to `outer_protocol` — the field RULE 9's
+// blocked_protocols matches — so an operator's existing `{"IP-4"}` blocklist
+// keeps blocking exactly what it blocked before. Both facts are asserted here so
+// a future change cannot drop either one.
 func TestAttack_EncapsulatedProtocolsAreNameableByPolicy(t *testing.T) {
 	cases := []struct {
-		name string
-		raw  []byte
-		want string
+		name    string
+		raw     []byte
+		wantL4  string // Protocol: the effective L4 (inner when judged)
+		wantOut string // OuterProtocol: the carrier, for blocked_protocols
+		judged  bool
 	}{
-		{"esp", r92IPv6(50, make([]byte, 16)), "IP-50"},
-		{"ipv4_in_ipv6", r92IPv6(41, r92IPv4(6, r92TCP(22))), "IP-41"},
-		{"gre", r92IPv6(47, make([]byte, 16)), "IP-47"},
-		{"ipip", r92IPv4(4, r92IPv4(6, r92TCP(22))), "IP-4"},
+		{"esp", r92IPv6(50, make([]byte, 16)), "IP-50", "IP-50", false},
+		{"ipv4_in_ipv6", r92IPv6(41, r92IPv4(6, r92TCP(22))), "TCP", "IP-41", true},
+		{"gre", r92IPv6(47, make([]byte, 16)), "IP-47", "IP-47", false},
+		{"ipip", r92IPv4(4, r92IPv4(6, r92TCP(22))), "TCP", "IP-4", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -265,10 +271,16 @@ func TestAttack_EncapsulatedProtocolsAreNameableByPolicy(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParsePacket: %v", err)
 			}
-			if pi.Protocol != tc.want {
-				t.Errorf("protocol = %q, want %q (RULE 9 blocked_protocols matches "+
-					"this name; quoting the inner packet's L4 here would be a fabrication)",
-					pi.Protocol, tc.want)
+			if pi.Protocol != tc.wantL4 {
+				t.Errorf("protocol = %q, want %q", pi.Protocol, tc.wantL4)
+			}
+			if pi.OuterProtocol != tc.wantOut {
+				t.Errorf("outer_protocol = %q, want %q (RULE 9 blocked_protocols matches "+
+					"this name; without it an operator's carrier blocklist would silently "+
+					"stop matching)", pi.OuterProtocol, tc.wantOut)
+			}
+			if pi.EncapsulationJudged != tc.judged {
+				t.Errorf("encapsulation_judged = %v, want %v", pi.EncapsulationJudged, tc.judged)
 			}
 		})
 	}
