@@ -6,6 +6,9 @@
 #
 # Input structure:
 #   input.packet       — parsed packet headers (src_ip, dst_ip, protocol, ports, flags, fragment)
+#                        — when a carrier protocol was judged, protocol/ports/flags/icmp_* describe
+#                          the INNER packet and inner_src_ip/inner_dst_ip carry its addresses
+#                          (R102/R103); src_ip/dst_ip remain the carrier endpoints for logging
 #   input.connection   — connection state (established, tcp_state, packets_in_flow, age_ms, recent_ports)
 #                        — every field is populated from conntrack by opa.BuildInput; packets_in_flow
 #                        and age_ms are the flow's REAL values, never constants (R92), and
@@ -113,6 +116,19 @@ deny_ip_spoofing if {
     not ip_in_subnets(src_ip, allowed_subnets)
 }
 
+# R103: a judged encapsulation carrier also reports its INNERMOST source. The
+# decapsulating host delivers that datagram, so an inner source outside the
+# allowlist is a spoofed source the outer check cannot see. Default-safe: the
+# shipped wildcard contains every address, so this fires only for an operator
+# who deliberately restricted allowed_subnets (who must then list the inner
+# subnets their permitted tunnels carry).
+deny_ip_spoofing if {
+    enable_ip_spoofing == true
+    inner_src := object.get(input.packet, "inner_src_ip", "")
+    inner_src != ""
+    not ip_in_subnets(inner_src, allowed_subnets)
+}
+
 allow := false if { deny_ip_spoofing }
 deny_reasons contains "IP spoofing detected" if { deny_ip_spoofing }
 
@@ -170,6 +186,16 @@ deny_ingress_egress if {
     enable_ingress_egress == true
     dst_ip := input.packet.dst_ip
     not ip_in_subnets(dst_ip, allowed_subnets)
+}
+
+# R103: the INNER destination of a judged carrier is what the decapsulating
+# host forwards to, so RULE 5 judges it too (default-safe for the same reason
+# as the RULE 1 inner-source rule above).
+deny_ingress_egress if {
+    enable_ingress_egress == true
+    inner_dst := object.get(input.packet, "inner_dst_ip", "")
+    inner_dst != ""
+    not ip_in_subnets(inner_dst, allowed_subnets)
 }
 
 allow := false if { deny_ingress_egress }

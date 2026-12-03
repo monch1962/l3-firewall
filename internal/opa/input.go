@@ -34,6 +34,12 @@ type PacketInfo struct {
 	// ExtChainUnresolved reports an IPv6 next-header chain past the walk
 	// budget: no L4 fields were resolved, so RULE 11d denies fail-closed.
 	ExtChainUnresolved bool `json:"ext_chain_unresolved"`
+	// R103: the innermost packet's addresses when an encapsulation carrier was
+	// judged. src_ip/dst_ip remain the carrier endpoints; these are the
+	// addresses the decapsulating host delivers, and thus what the blocklist
+	// and connection tracking judge. Omitted on a plain packet.
+	InnerSrcIP string `json:"inner_src_ip,omitempty"`
+	InnerDstIP string `json:"inner_dst_ip,omitempty"`
 }
 
 // ConnectionInfo holds connection tracking state for OPA input.
@@ -110,6 +116,8 @@ func BuildInput(pi *packet.PacketInfo, pps, bps float64, established bool, tcpSt
 			OuterProtocol:       pi.OuterProtocol,
 			EncapsulationJudged: pi.EncapsulationJudged,
 			ExtChainUnresolved:  pi.ExtChainUnresolved,
+			InnerSrcIP:          pi.InnerSrcIP,
+			InnerDstIP:          pi.InnerDstIP,
 		},
 		Connection: ConnectionInfo{
 			Established:   established,

@@ -70,6 +70,9 @@ type BlockLogEntry struct {
 	Reason     string    `json:"reason"`
 	PacketSize int       `json:"packet_size"`
 	TraceID    string    `json:"trace_id"`
+	// InnerSrcIP is the effective source when an encapsulation carrier was
+	// judged (R103); SrcIP then holds the carrier endpoint.
+	InnerSrcIP string `json:"inner_src_ip,omitempty"`
 }
 
 // Engine is the core firewall evaluation pipeline.
@@ -312,6 +315,7 @@ func (e *Engine) recordBlock(pi *packet.PacketInfo, reason, traceID string) {
 		Reason:     reason,
 		PacketSize: pi.PacketSize,
 		TraceID:    traceID,
+		InnerSrcIP: pi.InnerSrcIP,
 	}
 	if len(e.recentBlocks) >= maxRecentBlocks {
 		e.recentBlocks = e.recentBlocks[1:]
@@ -389,6 +393,7 @@ func (e *Engine) logAudit(eventType, traceID string, pi *packet.PacketInfo, reas
 		DstPort:    pi.DstPort,
 		PacketSize: pi.PacketSize,
 		Reason:     reason,
+		InnerSrcIP: pi.InnerSrcIP,
 	}); err != nil {
 		slog.Warn("audit log write failed", "error", err)
 	}
@@ -404,6 +409,22 @@ func (e *Engine) fireAlert(alertType alert.AlertType, message string) {
 			Timestamp: time.Now(),
 		})
 	}
+}
+
+// effectiveEndpoints returns the addresses that describe the traffic actually
+// DELIVERED, which is what connection tracking and the blocklist must judge.
+//
+// For a plain packet they are the packet's own addresses. For an encapsulation
+// carrier whose inner L3 header was resolved (R102/R103), they are the
+// innermost packet's: the decapsulating host strips the carrier and processes
+// the inner datagram, so keying state or a reputation lookup on the tunnel
+// endpoint lets a blocked source arrive inside a clean tunnel and folds every
+// host behind one tunnel into a single flow.
+func effectiveEndpoints(pi *packet.PacketInfo) (src, dst string) {
+	if pi.InnerSrcIP != "" {
+		return pi.InnerSrcIP, pi.InnerDstIP
+	}
+	return pi.SrcIP, pi.DstIP
 }
 
 // evaluatePacket runs the full firewall evaluation pipeline on a parsed packet.
@@ -428,6 +449,13 @@ func (e *Engine) evaluatePacket(pi *packet.PacketInfo, packetSize int) (result *
 
 	tid := newTraceID()
 
+	// The addresses the delivered traffic carries. Connection tracking, the
+	// per-source rate/flow limits and the threat-intel lookup all judge these
+	// (R103): inside a judged carrier they are the INNER packet's addresses,
+	// which is what the decapsulating host processes. pi.SrcIP/DstIP keep the
+	// carrier endpoints for logging and forensics.
+	srcIP, dstIP := effectiveEndpoints(pi)
+
 	// 1. Connection tracking with TCP state machine
 	//
 	// arrival carries the flow's state BEFORE this packet's flags are applied
@@ -439,14 +467,14 @@ func (e *Engine) evaluatePacket(pi *packet.PacketInfo, packetSize int) (result *
 	var arrival conntrack.ConnState
 	var flowLimited bool
 	if pi.Protocol == "TCP" {
-		flow, arrival = e.conntrack.UpdateTCPState(pi.SrcIP, pi.DstIP, pi.Protocol,
+		flow, arrival = e.conntrack.UpdateTCPState(srcIP, dstIP, pi.Protocol,
 			pi.SrcPort, pi.DstPort,
 			pi.TCPFlags.SYN, pi.TCPFlags.ACK, pi.TCPFlags.RST, pi.TCPFlags.FIN)
 		if flow == nil {
 			flowLimited = true
 		}
 	} else {
-		flow = e.conntrack.LookupOrCreate(pi.SrcIP, pi.DstIP, pi.Protocol, pi.SrcPort, pi.DstPort)
+		flow = e.conntrack.LookupOrCreate(srcIP, dstIP, pi.Protocol, pi.SrcPort, pi.DstPort)
 		if flow == nil {
 			flowLimited = true
 		}
@@ -463,17 +491,17 @@ func (e *Engine) evaluatePacket(pi *packet.PacketInfo, packetSize int) (result *
 	if flowLimited {
 		e.countBlocked("connection limit exceeded for source IP")
 		reason := "connection limit exceeded for source IP"
-		slog.Warn("blocked", "reason", reason, "src", pi.SrcIP, "dst", pi.DstIP,
+		slog.Warn("blocked", "reason", reason, "src", srcIP, "outer_src", pi.SrcIP, "dst", dstIP,
 			"protocol", pi.Protocol, "port", pi.DstPort, "trace_id", tid)
 		e.recordBlock(pi, reason, tid)
 		e.logAudit("packet_block", tid, pi, reason)
-		e.fireAlert(alert.AlertConnLimit, reason+" src="+pi.SrcIP)
+		e.fireAlert(alert.AlertConnLimit, reason+" src="+srcIP)
 		return &opa.Result{Allowed: false, Reason: reason}
 	}
 
 	// Track destination port for scan detection
 	if pi.Protocol == "TCP" || pi.Protocol == "UDP" {
-		e.conntrack.RecordDestPort(pi.SrcIP, pi.DstPort)
+		e.conntrack.RecordDestPort(srcIP, pi.DstPort)
 	}
 
 	// 3. L2 filtering — MAC address check
@@ -488,9 +516,11 @@ func (e *Engine) evaluatePacket(pi *packet.PacketInfo, packetSize int) (result *
 		}
 	}
 
-	// 4. Rate tracking — per-IP and per-destination-port
-	pps, bps := e.ratelimit.Allow(pi.SrcIP, packetSize)
-	portPPS, portBPS := e.ratelimit.AllowPort(pi.SrcIP, pi.DstPort, packetSize)
+	// 4. Rate tracking — per-IP and per-destination-port. R103: keyed on the
+	// EFFECTIVE source, so one host behind a tunnel cannot exhaust (or hide
+	// inside) another's per-source budget.
+	pps, bps := e.ratelimit.Allow(srcIP, packetSize)
+	portPPS, portBPS := e.ratelimit.AllowPort(srcIP, pi.DstPort, packetSize)
 
 	// 4a. Enforce the configured per-IP rate limits (--rate-limit-pps/-bps).
 	// The flags previously only populated Limiter fields that nothing ever
@@ -500,7 +530,7 @@ func (e *Engine) evaluatePacket(pi *packet.PacketInfo, packetSize int) (result *
 	if e.ratelimit.ExceedsLimit(pps, bps) {
 		reason := fmt.Sprintf("per-IP rate limit exceeded: %.0f pps / %.0f bps", pps, bps)
 		e.countBlocked(reason)
-		slog.Warn("blocked", "reason", reason, "src", pi.SrcIP, "dst", pi.DstIP,
+		slog.Warn("blocked", "reason", reason, "src", srcIP, "outer_src", pi.SrcIP, "dst", dstIP,
 			"protocol", pi.Protocol, "port", pi.DstPort, "trace_id", tid)
 		e.recordBlock(pi, reason, tid)
 		e.logAudit("packet_block", tid, pi, reason)
@@ -513,10 +543,10 @@ func (e *Engine) evaluatePacket(pi *packet.PacketInfo, packetSize int) (result *
 	// (BuildInput documents the field as "from this source"; the policy
 	// deny_new_conn_rate is a per-IP limit), and the 10000-entry cap aliased
 	// sustained floods at exactly 1000.0 so the rule could never fire.
-	newConnRate := e.conntrack.NewConnectionRate(pi.SrcIP)
+	newConnRate := e.conntrack.NewConnectionRate(srcIP)
 
 	// 3. Get recent ports for port scan detection
-	recentPorts := e.conntrack.GetRecentDestPorts(pi.SrcIP)
+	recentPorts := e.conntrack.GetRecentDestPorts(srcIP)
 
 	// 4. Build OPA input
 	tcpState := ""
@@ -526,22 +556,27 @@ func (e *Engine) evaluatePacket(pi *packet.PacketInfo, packetSize int) (result *
 	input := opa.BuildInput(pi, pps, bps, arrival.Established, tcpState,
 		portPPS, portBPS, newConnRate, recentPorts, flow.Packets, flow.AgeMs())
 
-	// 5. Threat intel check (if blocklist is configured)
-	if e.threatIntel != nil && e.threatIntel.Contains(pi.SrcIP) {
+	// 5. Threat intel check (if blocklist is configured). R103: the lookup
+	// judges the EFFECTIVE source — the inner address of a judged carrier —
+	// so a blocklisted host cannot arrive inside a clean tunnel endpoint.
+	if e.threatIntel != nil && e.threatIntel.Contains(srcIP) {
 		reason := "source IP in threat intelligence blocklist"
 		e.countBlocked(reason)
-		slog.Warn("blocked", "reason", reason, "src", pi.SrcIP, "dst", pi.DstIP,
+		slog.Warn("blocked", "reason", reason, "src", srcIP, "outer_src", pi.SrcIP, "dst", dstIP,
 			"protocol", pi.Protocol, "port", pi.DstPort, "trace_id", tid)
 		e.recordBlock(pi, reason, tid)
 		e.logAudit("packet_block", tid, pi, reason)
 		return &opa.Result{Allowed: false, Reason: reason}
 	}
 
-	// 6. GeoIP lookup (if GeoIP database is configured)
+	// 6. GeoIP lookup (if GeoIP database is configured). R103: reputation
+	// geography is a property of the delivered source (the inner address of a
+	// judged carrier), not the tunnel endpoint, for the same reason the
+	// threat-intel lookup is.
 	if e.geoipReader != nil {
 		input.Geo = opa.GeoInfo{
-			SrcCountry: e.geoipReader.LookupCountry(pi.SrcIP),
-			DstCountry: e.geoipReader.LookupCountry(pi.DstIP),
+			SrcCountry: e.geoipReader.LookupCountry(srcIP),
+			DstCountry: e.geoipReader.LookupCountry(dstIP),
 		}
 	}
 

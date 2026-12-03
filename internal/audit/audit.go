@@ -83,6 +83,10 @@ type AuditEvent struct {
 	DstPort    uint16    `json:"dst_port,omitempty"`    // destination port
 	PacketSize int       `json:"packet_size,omitempty"` // packet size in bytes
 	Reason     string    `json:"reason,omitempty"`      // why the action was taken
+	// InnerSrcIP is the delivered source when an encapsulation carrier was
+	// judged (R103). SrcIP then carries the tunnel endpoint, so the evidence
+	// names both without losing which host was actually blocked.
+	InnerSrcIP string `json:"inner_src_ip,omitempty"`
 }
 
 // Config controls the audit logger behaviour.

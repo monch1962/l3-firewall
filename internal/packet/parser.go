@@ -93,6 +93,14 @@ type PacketInfo struct {
 	// no L4 fields this parser reports, so the shipped policy denies it
 	// fail-closed (RULE 11d).
 	ExtChainUnresolved bool `json:"ext_chain_unresolved"`
+	// InnerSrcIP/InnerDstIP are the addresses of the INNERMOST packet when
+	// this packet is an encapsulation carrier whose inner L3 header was
+	// resolved (R103). The decapsulating host delivers the inner packet, so
+	// the blocklist and connection tracking judge these addresses; SrcIP/
+	// DstIP keep the carrier endpoints for logs and forensics. Empty on a
+	// plain packet or when the carrier is opaque/unjudged.
+	InnerSrcIP string `json:"inner_src_ip,omitempty"`
+	InnerDstIP string `json:"inner_dst_ip,omitempty"`
 }
 
 // ParsePacket decodes a raw IP packet (IPv4 or IPv6) and returns parsed fields.
@@ -665,6 +673,17 @@ func mergeInnerPacket(info *PacketInfo, inner *PacketInfo) bool {
 	info.TCPFlags = inner.TCPFlags
 	info.ICMPType = inner.ICMPType
 	info.ICMPCode = inner.ICMPCode
+	// R103: propagate the INNERMOST L3 identity, not just the L4 fields. The
+	// decapsulating host delivers the inner datagram, so the blocklist, the
+	// anti-spoofing allowlist and connection tracking must judge its
+	// addresses; the outer ones stay in SrcIP/DstIP for logs and forensics.
+	// A nested carrier that was itself judged has already set its own
+	// InnerSrcIP, so prefer that (deepest) value.
+	if inner.InnerSrcIP != "" {
+		info.InnerSrcIP, info.InnerDstIP = inner.InnerSrcIP, inner.InnerDstIP
+	} else {
+		info.InnerSrcIP, info.InnerDstIP = inner.SrcIP, inner.DstIP
+	}
 	if inner.Fragment.L4Incomplete {
 		info.Fragment.L4Incomplete = true
 	}

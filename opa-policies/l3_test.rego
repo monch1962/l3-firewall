@@ -777,3 +777,67 @@ test_unresolved_ext_chain_reason if {
         "encapsulation_judged": false, "ext_chain_unresolved": true,
     }
 }
+
+# =============================================================================
+# R103: the inner L3 identity of a judged encapsulation carrier
+# =============================================================================
+
+# The blocklisted/blocked INNER source is what the decapsulating host delivers.
+# With a restricted allowlist, an inner source outside it is spoofed traffic the
+# outer check cannot see.
+test_inner_source_outside_allowed_subnets_denied if {
+    not allow with input.packet as {
+        "protocol": "TCP", "src_ip": "10.9.9.9", "dst_ip": "10.0.0.5",
+        "src_port": 40000, "dst_port": 443,
+        "inner_src_ip": "203.0.113.50", "inner_dst_ip": "10.0.0.5",
+        "outer_protocol": "IP-4", "encapsulated": true,
+        "encapsulation": "IPv4-in-IPv4", "encapsulation_judged": true,
+        "tcp_flags": {"syn": true, "ack": false},
+    } with allowed_subnets as {"10.0.0.0/8"}
+}
+
+test_inner_source_outside_allowed_subnets_reason if {
+    deny_reasons["IP spoofing detected"] with input.packet as {
+        "protocol": "TCP", "src_ip": "10.9.9.9", "dst_ip": "10.0.0.5",
+        "src_port": 40000, "dst_port": 443,
+        "inner_src_ip": "203.0.113.50", "inner_dst_ip": "10.0.0.5",
+        "outer_protocol": "IP-4", "encapsulated": true,
+        "encapsulation": "IPv4-in-IPv4", "encapsulation_judged": true,
+        "tcp_flags": {"syn": true, "ack": false},
+    } with allowed_subnets as {"10.0.0.0/8"}
+}
+
+# False-block guard: an inner source inside the allowlist keeps flowing.
+test_inner_source_inside_allowed_subnets_allowed if {
+    allow with input.packet as {
+        "protocol": "TCP", "src_ip": "10.9.9.9", "dst_ip": "10.0.0.5",
+        "src_port": 40000, "dst_port": 443,
+        "inner_src_ip": "10.1.2.3", "inner_dst_ip": "10.0.0.5",
+        "outer_protocol": "IP-4", "encapsulated": true,
+        "encapsulation": "IPv4-in-IPv4", "encapsulation_judged": true,
+        "tcp_flags": {"syn": true, "ack": false},
+    } with allowed_subnets as {"10.0.0.0/8"}
+}
+
+# RULE 5 mirrors RULE 1 on the inner destination.
+test_inner_destination_outside_allowed_subnets_denied if {
+    not allow with input.packet as {
+        "protocol": "TCP", "src_ip": "10.9.9.9", "dst_ip": "10.0.0.5",
+        "src_port": 40000, "dst_port": 443,
+        "inner_src_ip": "10.1.2.3", "inner_dst_ip": "8.8.8.8",
+        "outer_protocol": "IP-4", "encapsulated": true,
+        "encapsulation": "IPv4-in-IPv4", "encapsulation_judged": true,
+        "tcp_flags": {"syn": true, "ack": false},
+    } with allowed_subnets as {"10.0.0.0/8"}
+}
+
+# Regression: a plain packet has no inner keys and the rules stay inert.
+test_plain_packet_unaffected_by_inner_address_rules if {
+    allow with input.packet as {
+        "protocol": "TCP", "src_ip": "10.9.9.9", "dst_ip": "10.0.0.5",
+        "src_port": 40000, "dst_port": 443,
+        "encapsulated": false, "encapsulation": "",
+        "encapsulation_judged": false, "ext_chain_unresolved": false,
+        "tcp_flags": {"syn": true, "ack": false},
+    } with allowed_subnets as {"10.0.0.0/8"}
+}
