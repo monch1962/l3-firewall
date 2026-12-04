@@ -40,6 +40,23 @@ type PacketInfo struct {
 	// and connection tracking judge. Omitted on a plain packet.
 	InnerSrcIP string `json:"inner_src_ip,omitempty"`
 	InnerDstIP string `json:"inner_dst_ip,omitempty"`
+	// R104: the address the destination will actually see — InnerSrcIP when a
+	// carrier was judged, the packet's own address otherwise. ALWAYS emitted
+	// (no omitempty): a Rego rule comparing an absent key is undefined, not
+	// false, so an omitted field would silently disable the rule it gates.
+	//
+	// This exists because R103 left two addresses on the input with no single
+	// "the real one": a policy rule written the obvious way (keyed on src_ip)
+	// judged the tunnel endpoint, and only the two shipped allowlist rules were
+	// patched to consult inner_src_ip. Operator-authored policy had no
+	// obviously-correct key. Rules that describe the delivered traffic must key
+	// on effective_*; src_ip/dst_ip stay for logging the carrier path.
+	EffectiveSrcIP string `json:"effective_src_ip"`
+	EffectiveDstIP string `json:"effective_dst_ip"`
+	// R104: every carrier hop traversed, outermost first (named by protocolName,
+	// the blocked_protocols vocabulary). Lets RULE 9 block a carrier at any
+	// nesting level instead of only the outermost.
+	EncapsulationChain []string `json:"encapsulation_chain,omitempty"`
 }
 
 // ConnectionInfo holds connection tracking state for OPA input.
@@ -98,6 +115,15 @@ func BuildInput(pi *packet.PacketInfo, pps, bps float64, established bool, tcpSt
 	portPPS, portBPS, newConnRate float64, recentPorts []uint16,
 	flowPackets, flowAgeMs int64) *Input {
 	now := time.Now().UTC()
+	// R104: one key for "the address the destination will see", so a policy
+	// author never has to remember the inner/outer conditional (R103 only
+	// patched the two shipped allowlist rules; operator policy had no
+	// obviously-correct field). Empty stays empty rather than being silently
+	// repointed: a rule keyed on src_ip must still be able to name the carrier.
+	effSrc, effDst := pi.SrcIP, pi.DstIP
+	if pi.InnerSrcIP != "" {
+		effSrc, effDst = pi.InnerSrcIP, pi.InnerDstIP
+	}
 	input := &Input{
 		Packet: PacketInfo{
 			SrcIP:      pi.SrcIP,
@@ -116,8 +142,13 @@ func BuildInput(pi *packet.PacketInfo, pps, bps float64, established bool, tcpSt
 			OuterProtocol:       pi.OuterProtocol,
 			EncapsulationJudged: pi.EncapsulationJudged,
 			ExtChainUnresolved:  pi.ExtChainUnresolved,
-			InnerSrcIP:          pi.InnerSrcIP,
-			InnerDstIP:          pi.InnerDstIP,
+			// The hidden/unjudged-carrier case ("neither") must never leave the
+			// effective pair empty — a rule keyed on it must stay decidable.
+			EffectiveSrcIP:     effSrc,
+			EffectiveDstIP:     effDst,
+			EncapsulationChain: pi.EncapsulationChain,
+			InnerSrcIP:         pi.InnerSrcIP,
+			InnerDstIP:         pi.InnerDstIP,
 		},
 		Connection: ConnectionInfo{
 			Established:   established,

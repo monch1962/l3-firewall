@@ -112,21 +112,14 @@ default allow := true
 
 deny_ip_spoofing if {
     enable_ip_spoofing == true
-    src_ip := input.packet.src_ip
+    # R104: judge the address the destination will actually see. R103 exposed the
+    # inner address as a SECOND key (inner_src_ip) and patched only this rule and
+    # RULE 5 to consult it — every other policy rule, shipped or operator-written,
+    # still judged the carrier endpoint. effective_src_ip is always emitted by
+    # opa.BuildInput; the object.get fallback keeps hand-written inputs (and
+    # pre-R104 snapshots) working unchanged.
+    src_ip := object.get(input.packet, "effective_src_ip", input.packet.src_ip)
     not ip_in_subnets(src_ip, allowed_subnets)
-}
-
-# R103: a judged encapsulation carrier also reports its INNERMOST source. The
-# decapsulating host delivers that datagram, so an inner source outside the
-# allowlist is a spoofed source the outer check cannot see. Default-safe: the
-# shipped wildcard contains every address, so this fires only for an operator
-# who deliberately restricted allowed_subnets (who must then list the inner
-# subnets their permitted tunnels carry).
-deny_ip_spoofing if {
-    enable_ip_spoofing == true
-    inner_src := object.get(input.packet, "inner_src_ip", "")
-    inner_src != ""
-    not ip_in_subnets(inner_src, allowed_subnets)
 }
 
 allow := false if { deny_ip_spoofing }
@@ -184,18 +177,10 @@ invalid_tcp_flags(flags) if { flags.syn == true; flags.fin == true }
 
 deny_ingress_egress if {
     enable_ingress_egress == true
-    dst_ip := input.packet.dst_ip
+    # R104: the INNER destination of a judged carrier is what the decapsulating
+    # host forwards to; effective_dst_ip names it (and falls back to dst_ip).
+    dst_ip := object.get(input.packet, "effective_dst_ip", input.packet.dst_ip)
     not ip_in_subnets(dst_ip, allowed_subnets)
-}
-
-# R103: the INNER destination of a judged carrier is what the decapsulating
-# host forwards to, so RULE 5 judges it too (default-safe for the same reason
-# as the RULE 1 inner-source rule above).
-deny_ingress_egress if {
-    enable_ingress_egress == true
-    inner_dst := object.get(input.packet, "inner_dst_ip", "")
-    inner_dst != ""
-    not ip_in_subnets(inner_dst, allowed_subnets)
 }
 
 allow := false if { deny_ingress_egress }
@@ -282,15 +267,37 @@ deny_blocked_protocol if { blocked_protocols[input.packet.protocol] }
 # R102: an ENCAPSULATED packet reports the inner L4 in `protocol` (so the port,
 # flag and ICMP rules judge what the destination will process), while the
 # CARRIER name moves to `outer_protocol`. A carrier blocklist entry — e.g.
-# {"IP-47"} to forbid GRE outright — must keep matching, so the carrier name is
-# checked too. Both spellings of "block this protocol" work.
-deny_blocked_protocol if {
-    outer := object.get(input.packet, "outer_protocol", "")
-    outer != ""
-    blocked_protocols[outer]
+# {"IP-47"} to forbid GRE outright — must keep matching.
+#
+# R104: `outer_protocol` is only the OUTERMOST header, so that check was
+# defeated by prepending one IPIP header — "forbid GRE outright" let
+# IPIP(GRE(...)) through because the GRE survived only in `encapsulation`
+# (the INNERMOST name), which this rule never consulted. The parser now reports
+# every hop in `encapsulation_chain`, so a carrier is blocked at ANY nesting
+# level, under the same protocolName spelling blocked_protocols already uses
+# ("IP-47" for GRE, matching what a bare GRE packet reports).
+#
+# blocked_protocol_hits is the single definition of "which blocked-protocol
+# entries this packet matches" — the deny rule and the reason both consume it,
+# so the reason names the protocol that was ACTUALLY blocked instead of always
+# echoing the outermost carrier.
+blocked_protocol_hits contains p if {
+    blocked_protocols[p]
+    p == input.packet.protocol
 }
+blocked_protocol_hits contains p if {
+    blocked_protocols[p]
+    p == object.get(input.packet, "outer_protocol", "")
+}
+blocked_protocol_hits contains p if {
+    some hop in object.get(input.packet, "encapsulation_chain", [])
+    blocked_protocols[p]
+    p == hop
+}
+
+deny_blocked_protocol if { count(blocked_protocol_hits) > 0 }
 allow := false if { deny_blocked_protocol }
-deny_reasons contains sprintf("blocked protocol %v", [object.get(input.packet, "outer_protocol", input.packet.protocol)]) if { deny_blocked_protocol }
+deny_reasons contains sprintf("blocked protocol %v", [p]) if { some p in blocked_protocol_hits }
 
 # =============================================================================
 # RULE 10: Traffic Rate Limit — per-IP packets/sec budget

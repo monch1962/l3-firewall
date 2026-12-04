@@ -790,6 +790,7 @@ test_inner_source_outside_allowed_subnets_denied if {
         "protocol": "TCP", "src_ip": "10.9.9.9", "dst_ip": "10.0.0.5",
         "src_port": 40000, "dst_port": 443,
         "inner_src_ip": "203.0.113.50", "inner_dst_ip": "10.0.0.5",
+        "effective_src_ip": "203.0.113.50", "effective_dst_ip": "10.0.0.5",
         "outer_protocol": "IP-4", "encapsulated": true,
         "encapsulation": "IPv4-in-IPv4", "encapsulation_judged": true,
         "tcp_flags": {"syn": true, "ack": false},
@@ -801,6 +802,7 @@ test_inner_source_outside_allowed_subnets_reason if {
         "protocol": "TCP", "src_ip": "10.9.9.9", "dst_ip": "10.0.0.5",
         "src_port": 40000, "dst_port": 443,
         "inner_src_ip": "203.0.113.50", "inner_dst_ip": "10.0.0.5",
+        "effective_src_ip": "203.0.113.50", "effective_dst_ip": "10.0.0.5",
         "outer_protocol": "IP-4", "encapsulated": true,
         "encapsulation": "IPv4-in-IPv4", "encapsulation_judged": true,
         "tcp_flags": {"syn": true, "ack": false},
@@ -813,6 +815,7 @@ test_inner_source_inside_allowed_subnets_allowed if {
         "protocol": "TCP", "src_ip": "10.9.9.9", "dst_ip": "10.0.0.5",
         "src_port": 40000, "dst_port": 443,
         "inner_src_ip": "10.1.2.3", "inner_dst_ip": "10.0.0.5",
+        "effective_src_ip": "10.1.2.3", "effective_dst_ip": "10.0.0.5",
         "outer_protocol": "IP-4", "encapsulated": true,
         "encapsulation": "IPv4-in-IPv4", "encapsulation_judged": true,
         "tcp_flags": {"syn": true, "ack": false},
@@ -825,6 +828,7 @@ test_inner_destination_outside_allowed_subnets_denied if {
         "protocol": "TCP", "src_ip": "10.9.9.9", "dst_ip": "10.0.0.5",
         "src_port": 40000, "dst_port": 443,
         "inner_src_ip": "10.1.2.3", "inner_dst_ip": "8.8.8.8",
+        "effective_src_ip": "10.1.2.3", "effective_dst_ip": "8.8.8.8",
         "outer_protocol": "IP-4", "encapsulated": true,
         "encapsulation": "IPv4-in-IPv4", "encapsulation_judged": true,
         "tcp_flags": {"syn": true, "ack": false},
@@ -838,6 +842,121 @@ test_plain_packet_unaffected_by_inner_address_rules if {
         "src_port": 40000, "dst_port": 443,
         "encapsulated": false, "encapsulation": "",
         "encapsulation_judged": false, "ext_chain_unresolved": false,
+        "tcp_flags": {"syn": true, "ack": false},
+    } with allowed_subnets as {"10.0.0.0/8"}
+}
+
+# =============================================================================
+# R104: the carrier must not launder what it carries
+# =============================================================================
+# Two facts the parser copies onto the outer packet decided whether the shipped
+# controls fired: the inner packet's FRAGMENT state and every CARRIER level.
+# R102/R103 copied neither completely, so an operator's enable_fragment control
+# and their carrier blocklist were both inert for tunneled traffic.
+
+# RULE 11 must fire on a fragment delivered inside a carrier. Pre-R104 the
+# carrier reported is_fragment=false/offset=0 and this packet was allowed.
+test_tunneled_non_first_fragment_denied if {
+    not allow with input.packet as {
+        "protocol": "TCP", "src_ip": "203.0.113.9", "dst_ip": "198.51.100.7",
+        "src_port": 40000, "dst_port": 443,
+        "encapsulated": true, "encapsulation": "IPv4-in-IPv4",
+        "outer_protocol": "IP-4", "encapsulation_judged": true,
+        "fragment": {"is_fragment": true, "offset": 8, "l4_incomplete": false},
+    } with enable_fragment as true
+}
+
+# False-block guard: a complete, unfragmented datagram inside the same carrier
+# must still pass (the fix must not turn "fragment attack" into "deny tunnels").
+test_tunneled_unfragmented_datagram_allowed if {
+    allow with input.packet as {
+        "protocol": "TCP", "src_ip": "203.0.113.9", "dst_ip": "198.51.100.7",
+        "src_port": 40000, "dst_port": 443,
+        "encapsulated": true, "encapsulation": "IPv4-in-IPv4",
+        "outer_protocol": "IP-4", "encapsulation_judged": true,
+        "fragment": {"is_fragment": false, "offset": 0, "l4_incomplete": false},
+    } with enable_fragment as true
+}
+
+# RULE 9 must block a carrier at ANY nesting level. "forbid GRE outright" was
+# defeated by prepending one IPIP header: outer_protocol reported the IPIP hop
+# and the GRE survived only in `encapsulation`, which RULE 9 never consulted.
+test_nested_carrier_protocol_denied if {
+    not allow with input.packet as {
+        "protocol": "TCP", "src_ip": "203.0.113.9", "dst_ip": "198.51.100.7",
+        "dst_port": 443, "outer_protocol": "IP-4",
+        "encapsulated": true, "encapsulation": "GRE", "encapsulation_judged": true,
+        "encapsulation_chain": ["IP-4", "IP-47"],
+        "tcp_flags": {"syn": true, "ack": false},
+    } with blocked_protocols as {"IP-47"}
+}
+
+test_nested_carrier_protocol_deny_reason if {
+    deny_reasons["blocked protocol IP-47"] with input.packet as {
+        "protocol": "TCP", "src_ip": "203.0.113.9", "dst_ip": "198.51.100.7",
+        "dst_port": 443, "outer_protocol": "IP-4",
+        "encapsulated": true, "encapsulation": "GRE", "encapsulation_judged": true,
+        "encapsulation_chain": ["IP-4", "IP-47"],
+        "tcp_flags": {"syn": true, "ack": false},
+    } with blocked_protocols as {"IP-47"}
+}
+
+# False-block guard: an unlisted nested chain keeps flowing.
+test_nested_carrier_unlisted_allowed if {
+    allow with input.packet as {
+        "protocol": "TCP", "src_ip": "203.0.113.9", "dst_ip": "198.51.100.7",
+        "dst_port": 443, "outer_protocol": "IP-4",
+        "encapsulated": true, "encapsulation": "GRE", "encapsulation_judged": true,
+        "encapsulation_chain": ["IP-4", "IP-47"],
+        "tcp_flags": {"syn": true, "ack": false},
+    } with blocked_protocols as {"IP-50"}
+}
+
+# RULE 9's single-level control (R102) must keep working unchanged.
+test_bare_carrier_protocol_still_denied if {
+    not allow with input.packet as {
+        "protocol": "TCP", "src_ip": "203.0.113.9", "dst_ip": "198.51.100.7",
+        "dst_port": 443, "outer_protocol": "IP-47",
+        "encapsulated": true, "encapsulation": "GRE", "encapsulation_judged": true,
+        "encapsulation_chain": ["IP-47"],
+        "tcp_flags": {"syn": true, "ack": false},
+    } with blocked_protocols as {"IP-47"}
+}
+
+# A plain packet carries no chain, so RULE 9 must not start blocking it.
+test_plain_packet_has_no_carrier_chain_to_match if {
+    allow with input.packet as {
+        "protocol": "TCP", "src_ip": "203.0.113.9", "dst_ip": "198.51.100.7",
+        "dst_port": 443, "tcp_flags": {"syn": true, "ack": false},
+    } with blocked_protocols as {"IP-47"}
+}
+
+# R104: the effective address is the ONE key a policy author should use. A rule
+# written the obvious way judges the delivered address, not the tunnel endpoint.
+test_effective_source_outside_allowlist_denied if {
+    not allow with input.packet as {
+        "protocol": "TCP", "src_ip": "10.9.9.9", "dst_ip": "10.0.0.5",
+        "src_port": 40000, "dst_port": 443,
+        "effective_src_ip": "203.0.113.50", "effective_dst_ip": "10.0.0.5",
+        "tcp_flags": {"syn": true, "ack": false},
+    } with allowed_subnets as {"10.0.0.0/8"}
+}
+
+test_effective_destination_outside_allowlist_denied if {
+    not allow with input.packet as {
+        "protocol": "TCP", "src_ip": "10.9.9.9", "dst_ip": "10.0.0.5",
+        "src_port": 40000, "dst_port": 443,
+        "effective_src_ip": "10.1.2.3", "effective_dst_ip": "8.8.8.8",
+        "tcp_flags": {"syn": true, "ack": false},
+    } with allowed_subnets as {"10.0.0.0/8"}
+}
+
+# Backward compatibility: an input that predates effective_* (or an
+# operator-authored test fixture) still falls back to src_ip/dst_ip.
+test_missing_effective_key_falls_back_to_packet_address if {
+    not allow with input.packet as {
+        "protocol": "TCP", "src_ip": "1.2.3.4", "dst_ip": "10.0.0.5",
+        "src_port": 40000, "dst_port": 443,
         "tcp_flags": {"syn": true, "ack": false},
     } with allowed_subnets as {"10.0.0.0/8"}
 }

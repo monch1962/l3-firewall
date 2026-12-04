@@ -101,6 +101,16 @@ type PacketInfo struct {
 	// plain packet or when the carrier is opaque/unjudged.
 	InnerSrcIP string `json:"inner_src_ip,omitempty"`
 	InnerDstIP string `json:"inner_dst_ip,omitempty"`
+	// EncapsulationChain lists every carrier protocol hop this packet
+	// traversed, OUTERMOST first, named by protocolName (the same vocabulary
+	// blocked_protocols uses: a bare GRE packet reports protocol "IP-47").
+	//
+	// R104: RULE 9's carrier block originally matched only OuterProtocol, the
+	// OUTERMOST header, so "forbid GRE outright" was defeated by prepending one
+	// IPIP header — the GRE survived only in Encapsulation (the INNERMOST
+	// name), which RULE 9 never consulted. Recording every hop closes that:
+	// the policy can block any level of a nested chain.
+	EncapsulationChain []string `json:"encapsulation_chain,omitempty"`
 }
 
 // ParsePacket decodes a raw IP packet (IPv4 or IPv6) and returns parsed fields.
@@ -573,6 +583,10 @@ func populateL4FromBytes(info *PacketInfo, raw []byte, off int, proto layers.IPP
 			info.Encapsulated = true
 			info.Encapsulation = name
 			info.OuterProtocol = info.Protocol
+			// R104: record THIS hop before judging the inner packet, so the
+			// chain is ordered outermost → innermost and a nested carrier's
+			// hops are appended after it by mergeInnerPacket.
+			info.EncapsulationChain = append(info.EncapsulationChain, protocolName(proto))
 			info.EncapsulationJudged = judgeEncapsulatedInner(info, raw, off, proto, depth)
 			if !info.EncapsulationJudged {
 				// Nothing inner was resolved: Protocol keeps the carrier name
@@ -687,6 +701,22 @@ func mergeInnerPacket(info *PacketInfo, inner *PacketInfo) bool {
 	if inner.Fragment.L4Incomplete {
 		info.Fragment.L4Incomplete = true
 	}
+	// R104: propagate the inner packet's FRAGMENT state. R102/R103 copied the
+	// ports and flags but not these three fields, so a non-first fragment
+	// delivered inside a carrier reached the policy as a complete, unfragmented
+	// datagram: RULE 11 (fragment attack) gates on is_fragment && offset > 0 and
+	// never fired, making the operator's enable_fragment control inert for
+	// tunneled traffic (the overlap/tiny-fragment evasion RULE 11 exists to
+	// stop). OR the booleans so an outer fragment fact is never erased, and take
+	// the inner offset when it is the one that is non-zero.
+	info.Fragment.IsFragment = info.Fragment.IsFragment || inner.Fragment.IsFragment
+	info.Fragment.MoreFragments = info.Fragment.MoreFragments || inner.Fragment.MoreFragments
+	if inner.Fragment.Offset > 0 {
+		info.Fragment.Offset = inner.Fragment.Offset
+	}
+	// R104: append every carrier hop the inner packet traversed, so a middle
+	// carrier in a nested chain stays visible to RULE 9's blocked_protocols.
+	info.EncapsulationChain = append(info.EncapsulationChain, inner.EncapsulationChain...)
 	if inner.ExtChainUnresolved {
 		info.ExtChainUnresolved = true
 	}
