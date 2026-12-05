@@ -692,7 +692,17 @@ func (t *Table) decrFlowCountLocked(srcIP string) {
 }
 
 // GetSrcFlowCount returns the number of active flows for a given source IP.
+//
+// R105: normalize the argument exactly as every writer to srcFlowCount does
+// (LookupOrCreate/UpdateTCPState normalize before storing; Delete/Expire/
+// evictOneLocked decrement by the flowKey's already-normalized srcIP). This is
+// the lone accessor that skipped it, so an IPv4-mapped alias
+// ("::ffff:10.0.0.1") queried a key the writer never stored and reported 0 for
+// a source that owns flows — the R40.5/R41 Add-Contains-Remove consistency rule
+// applied to the srcFlowCount map. Latent today (no production caller passes an
+// alias), fixed so the six IP-taking accessors are provably consistent.
 func (t *Table) GetSrcFlowCount(srcIP string) int {
+	srcIP = normalizeIP(srcIP)
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.srcFlowCount[srcIP]
