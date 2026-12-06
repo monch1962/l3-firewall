@@ -33,6 +33,11 @@ func TestAttack_NonHexMACCharacters(t *testing.T) {
 			if ok != false {
 				// These should never match any real MAC
 				t.Logf("MACAllowed(%q) = %v — no hex validation on MAC normalization", tt.mac, ok)
+			// DEFERRED (R106): observation-only by design. normalizeMAC strips
+			// every non-hex character, so a non-hex MAC normalizes to "" and is
+			// handled by the empty-MAC paths (R6.7 allowlist deny, R45 reject in
+			// RecordDHCP) rather than by a "hex validation" step. Not a defect;
+			// kept as a no-panic/behaviour record.
 			}
 		})
 	}
@@ -56,6 +61,8 @@ func TestAttack_BroadcastMACAddress(t *testing.T) {
 		t.Logf("Broadcast MAC correctly blocked: %s", reason)
 	} else {
 		t.Log("Broadcast MAC was not blocked — broadcast not in blocked list?")
+		// DEFERRED (R106): blocking broadcast/multicast is an explicit operator
+		// configuration (BlockedMACs), not a default — no finding.
 	}
 
 	// Test multicast MAC
