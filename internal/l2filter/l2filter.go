@@ -4,6 +4,7 @@ package l2filter
 
 import (
 	"fmt"
+	"log/slog"
 	"net"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ type Filter struct {
 	blockedMACs map[string]bool   // normalized MAC -> true
 	arpTable    map[string]string // IP -> MAC binding (from DHCP snooping)
 	maxARP      int               // max ARP table entries (from cfg, with default)
+	capWarned   bool              // the "table full, learning stopped" warning has fired
 }
 
 // NewFilter creates an L2 filter.
@@ -135,9 +137,48 @@ func (f *Filter) MACAllowed(srcMAC string) (bool, string) {
 	return true, ""
 }
 
+// learnLocked records key→mac when the table has room and REFUSES when it is
+// full. It returns whether the binding is stored.
+//
+// R106: the pre-R106 cap path deleted an ARBITRARY existing entry
+// (`for k := range f.arpTable { delete(f.arpTable, k); break }`) to make room
+// for every new binding. An ARP-spoof detector is a learning table — its only
+// defensive memory is the existing binding — so an eviction policy driven by
+// whoever can add entries is a bypass: an attacker on the L2 segment sends ARP
+// for distinct source IPs until the victim's binding has been deleted, then
+// sends a spoofed ARP for the victim's IP, which is now LEARNED instead of
+// flagged. Deleting the binding is the attack, so the fix is to stop
+// deleting: at capacity a new binding is refused and every established
+// binding keeps being verified. `maxARP` is far larger than a segment's host
+// count (default 65536), so a full table means an operator-sized mistake or an
+// attack — both of which the once-per-process warning reports.
+//
+// Updating an EXISTING key is always allowed: it replaces a value (no growth)
+// and RecordDHCP's DHCP-snooping input is authoritative.
+//
+// Must be called with f.mu held.
+func (f *Filter) learnLocked(key, norm string) bool {
+	if _, exists := f.arpTable[key]; exists {
+		f.arpTable[key] = norm
+		return true
+	}
+	if len(f.arpTable) >= f.maxARP {
+		if !f.capWarned {
+			f.capWarned = true
+			slog.Warn("l2filter: ARP table is full — new IP→MAC bindings are no longer learned, so ARP-spoof detection now covers only the bindings already recorded; raise MaxARPEntries if this segment is legitimately larger",
+				"cap", f.maxARP)
+		}
+		return false
+	}
+	f.arpTable[key] = norm
+	return true
+}
+
 // RecordDHCP snoops a DHCP ACK to build an IP→MAC binding.
 // Returns true if the binding was recorded or updated.
-// The ARP table is capped at maxARP entries to prevent memory exhaustion.
+// The ARP table is capped at maxARP entries to prevent memory exhaustion; at
+// capacity a NEW binding is refused (returning false, so the caller can report
+// it) rather than deleting an existing one (R106).
 // MACs that normalize to empty (e.g. "!!!", separators only) and empty IPs
 // are rejected: storing "" as a binding makes every subsequent CheckARP
 // from the LEGITIMATE host fail its binding comparison ("" != realMAC)
@@ -155,19 +196,14 @@ func (f *Filter) RecordDHCP(ip, mac string) bool {
 	if norm == "" || key == "" {
 		return false
 	}
-	// Evict one entry if table is full and this is a new key
-	if _, exists := f.arpTable[key]; !exists && len(f.arpTable) >= f.maxARP {
-		for k := range f.arpTable {
-			delete(f.arpTable, k)
-			break
-		}
-	}
-	f.arpTable[key] = norm
-	return true
+	return f.learnLocked(key, norm)
 }
 
 // CheckARP verifies that the given IP→MAC binding matches our known table.
-// If the IP is not in the table, it's recorded (learning mode).
+// If the IP is not in the table, it's recorded (learning mode) unless the
+// table is full — in which case the packet is still ALLOWED (nothing can be
+// proven about an IP the firewall has never seen) but the binding is not
+// stored and no existing binding is deleted (R106).
 // Returns (allowed, reason).
 func (f *Filter) CheckARP(ip, mac string) (bool, string) {
 	if f == nil {
@@ -184,14 +220,10 @@ func (f *Filter) CheckARP(ip, mac string) (bool, string) {
 
 	knownMAC, exists := f.arpTable[key]
 	if !exists {
-		// Learn new binding (cap table size for memory protection)
-		if len(f.arpTable) >= f.maxARP {
-			for k := range f.arpTable {
-				delete(f.arpTable, k)
-				break
-			}
-		}
-		f.arpTable[key] = norm
+		// Learning mode: allow the unknown host, and record the binding when
+		// there is room. A full table must stop LEARNING, not start dropping
+		// traffic and not delete a binding another host depends on.
+		f.learnLocked(key, norm)
 		return true, ""
 	}
 

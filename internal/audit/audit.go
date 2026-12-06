@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -205,6 +206,13 @@ func (l *Logger) Log(e AuditEvent) error {
 // without turning a hostile directory into an unbounded syscall loop.
 const maxRotatedNameAttempts = 100
 
+// rotatedTimeLayout is the one definition of a rotated backup name's timestamp
+// component: UTC, one-second resolution, fixed width so the suffix is the only
+// variable part. Shared by nextRotatedPath (which writes the name) and
+// rotationOrderKey (which reads it back) — R106, the R96.2 lesson that the
+// producer and the ordering key of a rotation name must be one definition.
+const rotatedTimeLayout = "20060102T150405Z"
+
 // nextRotatedPath returns the path this rotation will rename the live log to.
 //
 // R91: the name is not used blindly. It has one-second resolution
@@ -225,7 +233,7 @@ const maxRotatedNameAttempts = 100
 //
 // Must be called with l.mu held (or from a single-goroutine context).
 func nextRotatedPath(base string) string {
-	ts := time.Now().UTC().Format("20060102T150405Z")
+	ts := time.Now().UTC().Format(rotatedTimeLayout)
 	base = fmt.Sprintf("%s.%s", base, ts)
 	if _, err := os.Lstat(base); os.IsNotExist(err) {
 		return base
@@ -334,6 +342,59 @@ func (l *Logger) rotateLocked() error {
 // matches first, so cleanup converges).
 const maxCleanupEntries = 4096
 
+// rotationOrderKey parses one rotated backup path ("<base>.<ts>" or
+// "<base>.<ts>.<n>") into the chronological key retention orders by: the
+// timestamp and, within the same second, the numeric uniquifier.
+//
+// R106: the backup name has ONE-SECOND resolution, so every further rotation
+// inside the same second appends a uniquifier (.1, .2, … .10) and the names no
+// longer sort chronologically as strings — ".10" < ".2". Retaining on the
+// string therefore deleted the NEWEST backups past nine same-second rotations.
+// ok is false for anything that is not this firewall's own rotation name, so a
+// planted name can never displace a real backup from the retention window.
+func rotationOrderKey(base, path string) (ts time.Time, uniq int, ok bool) {
+	name := filepath.Base(path)
+	if !strings.HasPrefix(name, base+".") {
+		return time.Time{}, 0, false
+	}
+	rest := strings.TrimPrefix(name, base+".")
+	tsPart := rest
+	if i := strings.LastIndex(rest, "."); i > 0 {
+		if n, err := strconv.Atoi(rest[i+1:]); err == nil {
+			tsPart, uniq = rest[:i], n
+		}
+	}
+	ts, err := time.Parse(rotatedTimeLayout, tsPart)
+	if err != nil {
+		return time.Time{}, 0, false
+	}
+	return ts, uniq, true
+}
+
+// sortOldestFirst orders rotated backups for the retention removal loop, which
+// deletes from the front: names that are NOT this firewall's own rotation shape
+// come FIRST (removed before any real backup, so a planted name in the
+// attacker-writable log directory cannot consume a retention slot and push
+// evidence out of the window), then the real backups OLDEST-first by
+// (timestamp, uniquifier).
+func sortOldestFirst(base string, paths []string) {
+	sort.Slice(paths, func(i, j int) bool {
+		ti, ni, oki := rotationOrderKey(base, paths[i])
+		tj, nj, okj := rotationOrderKey(base, paths[j])
+		switch {
+		case oki && okj:
+			if !ti.Equal(tj) {
+				return ti.Before(tj)
+			}
+			return ni < nj
+		case oki != okj:
+			return !oki // a foreign name is removed first
+		default:
+			return paths[i] < paths[j]
+		}
+	})
+}
+
 // cleanupLocked removes old rotated files, keeping only the newest MaxBackups.
 // Must be called with l.mu held.
 func (l *Logger) cleanupLocked() {
@@ -381,7 +442,14 @@ func (l *Logger) cleanupLocked() {
 	// sorting the removal targets exactly the oldest backups and the
 	// newest MaxBackups (including the just-rotated file) survive — the
 	// documented "keep only MaxBackups most recent" contract.
-	sort.Strings(matches)
+	//
+	// R106: sorting the NAME is only chronological while the name carries no
+	// uniquifier. The timestamp has one-second resolution, so the rotations
+	// after the first inside a second are named .1 … .10 and ".10" sorts
+	// before ".2" — past nine same-second rotations the removal loop deleted
+	// the NEWEST backups and kept older ones (the R96.2 capture defect on the
+	// audit plane). Order by the PARSED (timestamp, uniquifier) instead.
+	sortOldestFirst(base, matches)
 	// Remove oldest (first in sorted list) until we're under limit
 	toRemove := len(matches) - l.cfg.MaxBackups
 	for i := 0; i < toRemove && i < len(matches); i++ {

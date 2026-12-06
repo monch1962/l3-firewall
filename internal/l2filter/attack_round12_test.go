@@ -55,37 +55,38 @@ func TestAttack_CheckARPMustCapLearningMode(t *testing.T) {
 	}
 }
 
-// ── R12.3: Eviction preserves recent bindings ─────────────────────
-// When the ARP table is full and a new binding arrives, the oldest
-// entry should be evicted. But the actual bound IPs should still
-// work correctly (verify eviction doesn't break known bindings).
+// ── R12.3: a large learned table keeps verifying its bindings ───────────
+// R12 asked for "the oldest entry should be evicted" when the table is full.
+// R106 replaced eviction with refuse-to-learn: an eviction policy driven by
+// whoever can add entries deletes the very binding the detector compares
+// against, so an ARP flood converted "detect spoof" into "learn spoof". The
+// property R12 actually wanted — a large learned table keeps working — is
+// asserted here; the cap behaviour itself is pinned by the R106 tests in
+// attack_round106_test.go. (R12's original body only logged the outcome.)
 func TestAttack_ARPTableEvictsOldest(t *testing.T) {
 	f := NewFilter(Config{EnableARPCheck: true})
 
-	// Fill arpTable with known bindings
-	for i := 0; i < 500; i++ {
+	for i := 0; i < 5000; i++ {
 		ip := "10.0.0." + itoa(i)
 		mac := "aa:bb:cc:dd:ee:" + itoa(i%256)
 		f.RecordDHCP(ip, mac)
 	}
 
-	// Verify recent bindings still work (ARP check passes)
-	ok, _ := f.CheckARP("10.0.0.499", "aa:bb:cc:dd:ee:"+itoa(499%256))
-	if !ok {
-		t.Log("Recent ARP binding evicted — eviction policy may be too aggressive")
-	} else {
-		t.Log("Recent ARP binding still present after eviction")
+	// A binding learned under load is still remembered: the correct MAC passes
+	// and a spoofed one is detected.
+	ip := "10.0.0.4999"
+	mac := "aa:bb:cc:dd:ee:" + itoa(4999%256)
+	if ok, reason := f.CheckARP(ip, mac); !ok {
+		t.Errorf("binding for %s no longer passes after 5000 learnings: %s", ip, reason)
 	}
-
-	// Fill more to trigger more eviction
-	for i := 500; i < 10000; i++ {
-		ip := "10.0.0." + itoa(i)
-		mac := "aa:bb:cc:dd:ee:" + itoa(i%256)
-		f.RecordDHCP(ip, mac)
+	if ok, _ := f.CheckARP(ip, "de:ad:be:ef:00:01"); ok {
+		t.Errorf("a spoofed MAC for %s was allowed after 5000 learnings — the learned binding was lost", ip)
 	}
 
 	f.mu.RLock()
 	size := len(f.arpTable)
 	f.mu.RUnlock()
-	t.Logf("ARP table size after all insertions: %d", size)
+	if size > f.maxARP {
+		t.Errorf("ARP table grew to %d entries, above its cap of %d", size, f.maxARP)
+	}
 }
