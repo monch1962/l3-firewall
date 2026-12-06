@@ -33,11 +33,11 @@ func TestAttack_NonHexMACCharacters(t *testing.T) {
 			if ok != false {
 				// These should never match any real MAC
 				t.Logf("MACAllowed(%q) = %v — no hex validation on MAC normalization", tt.mac, ok)
-			// DEFERRED (R106): observation-only by design. normalizeMAC strips
-			// every non-hex character, so a non-hex MAC normalizes to "" and is
-			// handled by the empty-MAC paths (R6.7 allowlist deny, R45 reject in
-			// RecordDHCP) rather than by a "hex validation" step. Not a defect;
-			// kept as a no-panic/behaviour record.
+				// DEFERRED (R106): observation-only by design. normalizeMAC strips
+				// every non-hex character, so a non-hex MAC normalizes to "" and is
+				// handled by the empty-MAC paths (R6.7 allowlist deny, R45 reject in
+				// RecordDHCP) rather than by a "hex validation" step. Not a defect;
+				// kept as a no-panic/behaviour record.
 			}
 		})
 	}
