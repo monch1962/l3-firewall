@@ -114,21 +114,20 @@ type Engine struct {
 	recentMu     sync.RWMutex
 	recentBlocks []BlockLogEntry
 
-	// pcap failure reporting (R96.3). The pcap writer runs on the NFQUEUE
-	// receive goroutine and a persistent failure (disk full, unwritable dir,
-	// a planted hard link/symlink at the rotation name) would otherwise log
-	// one line per BLOCKED PACKET — ~83k lines/s at the firewall's throughput
-	// ceiling, on the goroutine that must deliver verdicts, and the operator's
-	// shipper sees a wall of identical lines instead of one actionable warning.
-	// The first occurrence of a distinct failure text is logged immediately;
-	// the same text is then suppressed for pcapErrLogInterval, and a changed
-	// text is logged immediately (a transition from one outage mode to another
-	// stays visible). A successful write clears the latch so a recurrence after
-	// recovery is reported again. This mirrors R91's audit-rotation posture.
-	pcapErrMu     sync.Mutex
-	pcapErrText   string
-	pcapErrAt     time.Time
-	pcapErrActive atomic.Bool // fast path: false on a healthy hot path
+	// pcap and audit failure reporting (R96.3/R107). Both writers run on the
+	// NFQUEUE receive goroutine, and both are called on the packet path —
+	// pcapWriter for every BLOCKED packet, auditLogger for EVERY packet — so a
+	// persistent failure of either would otherwise log one structured line per
+	// packet: ~83k lines/s at the firewall's throughput ceiling, on the
+	// goroutine that must deliver verdicts, and the operator's shipper sees a
+	// wall of identical lines instead of one actionable warning. The gate logs
+	// the first occurrence of a distinct failure text immediately, suppresses
+	// repeats of the same text for errLogInterval, and re-arms on success (so a
+	// recurrence after recovery is reported again). One implementation for both
+	// branches: R96.3 fixed the pcap branch only and the audit branch beside it
+	// kept flooding.
+	pcapErrGate  errGate
+	auditErrGate errGate
 
 	// NFQUEUE lifecycle
 	lifecycleMu sync.RWMutex // guards ctx/cancel (Run vs Stop, R50)
@@ -378,6 +377,11 @@ func (e *Engine) countAuditBlock(reason string) {
 }
 
 // logAudit writes a structured audit event if the audit logger is configured.
+//
+// A write failure is reported through the shared per-text gate (R107): logAudit
+// runs for EVERY packet, so an unthrottled warning here is a per-packet log line
+// on the NFQUEUE receive goroutine. A successful write re-arms reporting, so a
+// failure recurring after recovery is reported again.
 func (e *Engine) logAudit(eventType, traceID string, pi *packet.PacketInfo, reason string) {
 	if e.auditLogger == nil {
 		return
@@ -395,7 +399,9 @@ func (e *Engine) logAudit(eventType, traceID string, pi *packet.PacketInfo, reas
 		Reason:     reason,
 		InnerSrcIP: pi.InnerSrcIP,
 	}); err != nil {
-		slog.Warn("audit log write failed", "error", err)
+		e.logAuditWriteError(err)
+	} else {
+		e.auditErrGate.clear()
 	}
 }
 
@@ -758,41 +764,89 @@ func (e *Engine) handleQueuePacket(nf verdictSender, attr nfqueue.Attribute) int
 	return 0 // keep the receive loop alive
 }
 
-// pcapErrLogInterval bounds how often the SAME pcap write failure may be
-// logged (R96.3). Long enough that a sustained outage is one line per window
-// in an operator's log stream, short enough that the outage is never stale.
-const pcapErrLogInterval = 10 * time.Second
+// errLogInterval bounds how often the SAME evidence-plane failure text may be
+// logged (R96.3). Long enough that a sustained outage is one line per window in
+// an operator's log stream, short enough that the outage is never stale.
+const errLogInterval = 10 * time.Second
 
-// logPcapWriteError reports a pcap write failure without turning a persistent
-// one into a per-packet log flood (R96.3). See the field comment on pcapErrMu.
-func (e *Engine) logPcapWriteError(err error) {
-	text := err.Error()
+// errGate suppresses repeats of the same error TEXT for a window.
+//
+// The first occurrence of a distinct text is reported immediately; the same text
+// is then suppressed for the window; a CHANGED text is reported immediately, so
+// a transition from one outage mode to another stays visible (R96.3). clear()
+// re-arms reporting after a success so a recurrence is not silently swallowed.
+//
+// A single implementation serves every per-packet failure reporter (pcap and
+// audit): the guard class belongs in one place, or a later consumer inherits
+// only part of it (R107 — R96.3 fixed the pcap branch and the audit branch
+// beside it kept logging one line per packet).
+type errGate struct {
+	mu     sync.Mutex
+	window time.Duration // 0 = errLogInterval
+	text   string
+	at     time.Time
+	active atomic.Bool // fast path: false on a healthy hot path
+}
+
+// shouldLog reports whether text must be logged now, and records it.
+func (g *errGate) shouldLog(text string) bool {
+	window := g.window
+	if window <= 0 {
+		window = errLogInterval
+	}
 	now := time.Now()
-	e.pcapErrMu.Lock()
-	defer e.pcapErrMu.Unlock()
-	if text == e.pcapErrText && now.Sub(e.pcapErrAt) < pcapErrLogInterval {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if text == g.text && now.Sub(g.at) < window {
+		return false
+	}
+	g.text = text
+	g.at = now
+	g.active.Store(true)
+	return true
+}
+
+// clear re-arms reporting after a successful write. The atomic fast path keeps
+// the healthy hot path free of a mutex acquisition: the lock is taken only
+// while a failure is latched.
+func (g *errGate) clear() {
+	if !g.active.Load() {
 		return
 	}
-	e.pcapErrText = text
-	e.pcapErrAt = now
-	e.pcapErrActive.Store(true)
-	slog.Warn("pcap write failed", "error", text)
+	g.mu.Lock()
+	g.text = ""
+	g.at = time.Time{}
+	g.active.Store(false)
+	g.mu.Unlock()
+}
+
+// logPcapWriteError reports a pcap write failure without turning a persistent
+// one into a per-packet log flood (R96.3).
+func (e *Engine) logPcapWriteError(err error) {
+	if e.pcapErrGate.shouldLog(err.Error()) {
+		slog.Warn("pcap write failed", "error", err.Error())
+	}
 }
 
 // clearPcapWriteError re-arms pcap failure reporting after a successful write
 // (R96.3), so a failure that recurs after recovery is reported again instead of
-// being suppressed for the rest of the process's life. The atomic fast path
-// keeps the healthy hot path free of a mutex acquisition: the lock is taken
-// only while a failure is latched.
-func (e *Engine) clearPcapWriteError() {
-	if !e.pcapErrActive.Load() {
-		return
+// being suppressed for the rest of the process's life.
+func (e *Engine) clearPcapWriteError() { e.pcapErrGate.clear() }
+
+// logAuditWriteError reports an audit write failure without turning a
+// persistent one into a per-packet log flood (R107).
+//
+// logAudit is called for EVERY packet — allow and block — so an unthrottled
+// warning here is a per-PACKET line on the NFQUEUE receive goroutine: the exact
+// harm R96.3 fixed one branch over for pcap, where the failure is at least
+// limited to blocked packets. The audit logger bounds its own rotation ATTEMPTS
+// (R107 in internal/audit), and the error it returns while the window is closed
+// has a constant text, so this gate reports the outage once per window instead
+// of once per packet.
+func (e *Engine) logAuditWriteError(err error) {
+	if e.auditErrGate.shouldLog(err.Error()) {
+		slog.Warn("audit log write failed", "error", err.Error())
 	}
-	e.pcapErrMu.Lock()
-	e.pcapErrText = ""
-	e.pcapErrAt = time.Time{}
-	e.pcapErrActive.Store(false)
-	e.pcapErrMu.Unlock()
 }
 
 // saveState persists the engine's block stats to a JSON file.

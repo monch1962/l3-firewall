@@ -105,7 +105,33 @@ type Logger struct {
 	cfg     Config
 	size    int64 // current file size in bytes
 	closed  bool
+
+	// Bounded rotation retry (R107). `size` is incremented even when a
+	// rotation fails, and only a SUCCESSFUL rotate/recover resets it, so any
+	// failure that ends outside that path leaves the logger above the
+	// threshold: Log would then re-enter the rotation on every event. These
+	// fields floor the attempt rate. retryInterval is a field rather than the
+	// constant so tests can shorten it; production always uses
+	// rotateRetryInterval. Guarded by mu like the rest of the logger.
+	retryInterval  time.Duration
+	nextRotateTry  time.Time // earliest time another attempt may run
+	lastRotateErr  error     // cause reported (via Unwrap) while the window is closed
+	rotateAttempts int       // total rotation attempts
 }
+
+// rotateRetryInterval floors the rate of rotation ATTEMPTS after a failure
+// (R107). Rotation is designed as a once-per-MaxSizeMB event, but a refused
+// rotation (the R64 directory-symlink swap, or a re-open that itself fails)
+// does not reset `size`, so without a floor the NEXT audited event re-enters the
+// whole path (a path-component symlink walk, close, rename, open) and fails
+// again — per event, and Engine.logAudit calls this for every packet on the
+// NFQUEUE receive goroutine. Measured pre-fix at ~1.3 µs/event of walk plus a
+// per-packet warning line from the engine. This is the R96.1 capture finding on
+// the audit plane: capture was given a bounded retry, audit was not. One attempt
+// per interval keeps retention self-healing (once the directory is real again
+// the next attempt succeeds) while bounding a persistent failure to one attempt
+// per second.
+const rotateRetryInterval = time.Second
 
 // NewLogger creates a new audit logger. If Config.Path is empty, a default is used.
 // The default path is relative to avoid requiring root permissions for creation.
@@ -159,10 +185,11 @@ func NewLogger(cfg Config) (*Logger, error) {
 	}
 
 	return &Logger{
-		file:    file,
-		encoder: json.NewEncoder(file),
-		cfg:     cfg,
-		size:    fi.Size(),
+		file:          file,
+		encoder:       json.NewEncoder(file),
+		cfg:           cfg,
+		size:          fi.Size(),
+		retryInterval: rotateRetryInterval,
 	}, nil
 }
 
@@ -280,9 +307,46 @@ func (l *Logger) recoverLocked(cause error) error {
 	return cause
 }
 
-// rotateLocked renames the current file and opens a new one.
+// retryError is returned while the rotation retry window is closed (R107): the
+// last attempt is known to have failed, so this event issues no syscalls at all.
+// The message is deliberately CONSTANT — Engine.logAudit dedupes by error text,
+// so a per-event-varying string would re-open the per-packet log flood this fix
+// exists to bound. The underlying failure is available through Unwrap.
+type retryError struct {
+	cause    error
+	attempts int
+}
+
+func (e *retryError) Error() string {
+	return "audit log rotation is failing and will be retried; events are still appended to the live log"
+}
+
+func (e *retryError) Unwrap() error { return e.cause }
+
+// rotateLocked rotates under a bounded failure backoff (R107). While the window
+// is closed the call issues no syscalls and returns the constant retryError, so
+// a persistent failure costs one attempt per interval instead of one per audited
+// event (Engine.logAudit calls this path for every packet).
 // Must be called with l.mu held.
 func (l *Logger) rotateLocked() error {
+	if time.Now().Before(l.nextRotateTry) {
+		return &retryError{cause: l.lastRotateErr, attempts: l.rotateAttempts}
+	}
+	l.rotateAttempts++
+	if err := l.rotateOnceLocked(); err != nil {
+		l.lastRotateErr = err
+		l.nextRotateTry = time.Now().Add(l.retryInterval)
+		return err
+	}
+	l.lastRotateErr = nil
+	l.nextRotateTry = time.Time{}
+	return nil
+}
+
+// rotateOnceLocked performs one rotation attempt: renames the current file and
+// opens a new one. Must be called with l.mu held (reached through rotateLocked,
+// which owns the retry gate).
+func (l *Logger) rotateOnceLocked() error {
 	// Re-verify the log directory on EVERY rotation (R64). R45's walk
 	// runs once at NewLogger, but rotations re-resolve the log path
 	// fresh (os.Rename, openAuditFile, cleanup scan): the DEFAULT dir
