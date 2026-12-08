@@ -3,10 +3,8 @@
 package syncer
 
 import (
-	"context"
 	"strings"
 	"testing"
-	"time"
 )
 
 // ── R12.4: loadCurrent must enforce MaxPolicySize ─────────────────
@@ -48,27 +46,9 @@ func TestAttack_LoadCurrentMustEnforcePolicySize(t *testing.T) {
 // process the same etcd events. This leaks goroutines and causes
 // duplicate onUpdate calls. Start() should be idempotent.
 func TestAttack_StartMustBeIdempotent(t *testing.T) {
-	var callCount int
-	onUpdate := func(policy string) error {
-		callCount++
-		return nil
-	}
-
-	s := &Syncer{
-		key:      "/test/policy",
-		stopCh:   make(chan struct{}),
-		onUpdate: onUpdate,
-	}
-
-	// Start 5 times — should only start one watcher if idempotent
-	for i := 0; i < 5; i++ {
-		s.Start(context.Background())
-	}
-
-	time.Sleep(30 * time.Millisecond)
-
-	// Close should clean up
-	_ = s.Close()
-
-	t.Log("Multiple Start() calls completed — verify only one goroutine was spawned")
+	// R108: this test previously only logged "verify only one goroutine was
+	// spawned" and could never fail, so it could not detect the regression it
+	// names. The property is asserted here (shared with R9.1): one load, one
+	// watcher, regardless of how many times Start() is called.
+	assertStartIdempotent(t)
 }

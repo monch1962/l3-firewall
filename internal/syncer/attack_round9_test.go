@@ -1,11 +1,8 @@
 package syncer
 
 import (
-	"context"
 	"strings"
-	"sync/atomic"
 	"testing"
-	"time"
 )
 
 // ── R9.1: Multiple Start() spawns duplicate watchers ──────────────────
@@ -14,34 +11,11 @@ import (
 // 1) Goroutine leak — each call adds a new goroutine that never exits
 // 2) Duplicate event processing — each watcher handles the same events
 func TestAttack_MultipleStartLeaksWatchers(t *testing.T) {
-	var callCount atomic.Int32
-	onUpdate := func(policy string) error {
-		callCount.Add(1)
-		return nil
-	}
-
-	s := &Syncer{
-		key:      "/test/policy",
-		stopCh:   make(chan struct{}),
-		onUpdate: onUpdate,
-	}
-
-	// Start multiple times — Start() is idempotent since R12 (startOnce),
-	// so only ONE watcher goroutine is ever spawned regardless of the
-	// number of calls.
-	for i := 0; i < 5; i++ {
-		s.Start(context.Background())
-	}
-
-	// Let goroutines settle
-	time.Sleep(50 * time.Millisecond)
-
-	// Close once should stop all watchers
-	_ = s.Close()
-
-	// R9 documented "each call leaks a goroutine"; R12 added startOnce.
-	// R41: converted to FIXED — subsequent Start() calls are no-ops.
-	t.Log("FIXED (R12): Start() is idempotent via startOnce — no goroutine leak from repeated calls")
+	// R108: R41 converted this to a "FIXED" t.Log, which can never fail. The
+	// claim (startOnce ⇒ ONE watcher, ONE load regardless of Start() count) is
+	// now a real assertion — it fails if the once is removed. Shared with
+	// R12.5 via assertStartIdempotent (one implementation, not two).
+	assertStartIdempotent(t)
 }
 
 // ── R9.2: Policy value size limit in loadCurrent ──────────────────
