@@ -441,6 +441,16 @@ func rotationOrderKey(base, path string) (ts time.Time, uniq int, ok bool) {
 // attacker-writable log directory cannot consume a retention slot and push
 // evidence out of the window), then the real backups OLDEST-first by
 // (timestamp, uniquifier).
+//
+// Residual, for honesty (the capture plane's sibling finding, R109): a name in
+// the exact rotation shape carrying a FUTURE timestamp parses as one of ours
+// and therefore sorts newest, so it can hold a retention slot for as long as
+// the clock never reaches it. It is not distinguishable from a real backup
+// without guessing at clock skew (an NTP step backwards would make a genuine
+// backup look future-dated, and removing that is the R69 harm), so it stays a
+// documented residual rather than a predicate; the standing threat model
+// already gives that attacker write access to the directory, where unlinking
+// the backups is strictly easier.
 func sortOldestFirst(base string, paths []string) {
 	sort.Slice(paths, func(i, j int) bool {
 		ti, ni, oki := rotationOrderKey(base, paths[i])

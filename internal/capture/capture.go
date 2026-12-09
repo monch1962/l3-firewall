@@ -55,7 +55,7 @@ const rotateRetryInterval = time.Second
 
 // rotationName is the single definition of a rotation file's name. The index
 // is zero-padded to five digits; R96.2 shows why the padding width must not be
-// relied on for ordering (see sortByRotationIndex).
+// relied on for ordering (see sortForRetention).
 func rotationName(n int) string {
 	return fmt.Sprintf("blocked_%05d.pcap", n)
 }
@@ -85,32 +85,65 @@ func rotationIndex(path string) (int, bool) {
 	return n, true
 }
 
-// sortByRotationIndex orders capture paths OLDEST-FIRST by their NUMERIC
-// rotation index, so the retention removal loop deletes the oldest captures.
+// retentionRank ranks one capture path for the retention removal loop, which
+// deletes from the FRONT of the sorted match set. Lower rank is removed first.
 //
-// R69 fixed retention inversion caused by DIRECTORY order (tmpfs reverse
-// creation) by sorting before removal — but the sort was `sort.Strings` over
-// `blocked_%05d.pcap`, which is numerically ordered only while the index fits
-// in five digits. At rotation 100000 the name is "blocked_100000.pcap", and
-// '1' < '9' means it sorts BEFORE "blocked_99999.pcap": from then on the
-// removal loop deletes the NEWEST captures and keeps the OLDEST — the exact
-// R69 harm on the sort key instead of the read order, and 1e9 blocked packets
-// reach the boundary (~17 minutes of a 1 Mpps flood), which is precisely when
-// the forensic evidence matters. Comparing the parsed index is total and
-// stable; names that are not the firewall's own rotation names sort last so a
-// foreign file can never displace a real capture from the retention window.
-func sortByRotationIndex(paths []string) {
+// R109: the rank answers "is this file evidence of THIS run?" before it asks
+// "which is older?". Only a rotation index in 1..curFileN is a file this run
+// created — indices are sequential from 1 and advance only on a successful
+// rotation (R93) — so an unparseable name, the never-created index 0, and an
+// index above curFileN are all NOT this run's evidence. They are removed
+// before any own capture. The two shapes this closes:
+//
+//   - a planted blocked_<junk>.pcap: it matches the cleanup prefix/suffix
+//     filter and is therefore counted toward the MaxFiles window, so the
+//     pre-R109 comparator (`return oki`, foreign names LAST) made it outlive
+//     every real capture — three planted names deleted the whole own window
+//     except the file the rotation had just opened (measured R109.1). This is
+//     the sibling of audit.sortOldestFirst (R106), which removes foreign names
+//     FIRST for exactly this reason; the pcap directory is the same
+//     attacker-writable store (the R42/R45/R55 threat model).
+//   - a planted VALID index above curFileN (blocked_99999.pcap): it parses,
+//     so it outranked every own capture as "newest" forever, and each rotation
+//     then deleted the capture it had just created (measured R109.2). A prior
+//     run's index this run has not reached is the same shape and is also
+//     pruned first — which is the aim of mechanism 2 ("indices the current run
+//     never reaches"), not evidence the current incident needs.
+//
+// Among a group, order by the PARSED index ascending: `blocked_%05d.pcap` is
+// lexicographically ordered only to index 99999 (R96.2).
+//
+// Residual (documented, same in the audit sibling): a name in the exact
+// rotation shape whose index is INSIDE 1..curFileN is indistinguishable from
+// a file this run created, so a planted blocked_00002.pcap can still occupy a
+// slot. Closing it would need a per-run generation marker in the filename;
+// the standing threat model already gives that attacker write access to the
+// directory, where unlinking the captures directly is strictly easier.
+func retentionRank(path string, curFileN int) (group, idx int) {
+	n, ok := rotationIndex(path)
+	if !ok {
+		return 0, -1
+	}
+	if n < 1 || n > curFileN {
+		return 0, n
+	}
+	return 1, n
+}
+
+// sortForRetention orders capture paths so the retention removal loop discards
+// names this run did not create before any of its own captures, then its own
+// captures oldest-first (see retentionRank for the policy and its rationale).
+func sortForRetention(paths []string, curFileN int) {
 	sort.Slice(paths, func(i, j int) bool {
-		ni, oki := rotationIndex(paths[i])
-		nj, okj := rotationIndex(paths[j])
-		switch {
-		case oki && okj:
-			return ni < nj
-		case oki != okj:
-			return oki
-		default:
-			return paths[i] < paths[j]
+		gi, ii := retentionRank(paths[i], curFileN)
+		gj, ij := retentionRank(paths[j], curFileN)
+		if gi != gj {
+			return gi < gj
 		}
+		if ii != ij {
+			return ii < ij
+		}
+		return paths[i] < paths[j]
 	})
 }
 
@@ -373,9 +406,10 @@ func (w *Writer) cleanupLocked() {
 	// ones (retention inverted). R96.2: the sort must compare the NUMERIC
 	// rotation index, not the name string — `blocked_%05d.pcap` is ordered
 	// lexicographically only up to index 99999, and past that the newest
-	// captures sort first and the removal loop deletes them (see
-	// sortByRotationIndex).
-	sortByRotationIndex(matches)
+	// captures sort first and the removal loop deletes them. R109: names
+	// this run did not create (unparseable, index 0, or an index above
+	// curFileN) are removed BEFORE any own capture — see retentionRank.
+	sortForRetention(matches, w.curFileN)
 	// Never remove the file this rotation JUST opened (index curFileN): it
 	// is definitionally not stale — it is the current forensic capture
 	// receiving WriteBlock writes. Mechanism 1 (indexed removal) already

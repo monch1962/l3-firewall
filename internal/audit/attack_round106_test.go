@@ -152,9 +152,12 @@ func TestAttack_CleanupMixedSecondOrderingKeepsNewest(t *testing.T) {
 // backup to be lost ──────────────────────────────────────────────────────
 // The directory is attacker-writable (the default /tmp/l3-firewall), so the
 // ordering key must not be gameable by planting a name. This pins the
-// invariant the new (timestamp, uniquifier) ordering has to preserve: the
-// newest real backups survive whatever else is in the directory. A name that
-// is not the firewall's own rotation shape sorts LAST, after every real one.
+// invariant sortOldestFirst implements: a name that is not the firewall's own
+// rotation shape is removed FIRST (it is not evidence), so the newest real
+// backups survive whatever else is in the directory. (R109 corrected this
+// comment — it previously said "sorts LAST, after every real one", the
+// opposite of both the code and its own expectation below: with a foreign
+// name sorted last, "20260102" would be deleted and the foreign name kept.)
 func TestAttack_CleanupForeignNameCannotDisplaceBackup(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "audit.log")
