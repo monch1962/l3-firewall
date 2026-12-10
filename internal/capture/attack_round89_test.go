@@ -31,7 +31,9 @@ func TestAttack_PcapEvidenceWorldReadable(t *testing.T) {
 	}
 	defer w.Close()
 
-	// A minimal Ethernet/IPv4/TCP frame, as the engine would hand it over.
+	// Bytes are irrelevant to this permission check; this is an L3 IPv4/TCP
+	// shape, the form the engine actually passes to WriteBlock (the NFQUEUE
+	// payload — no Ethernet header, R110).
 	frame := []byte{
 		0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x08, 0x00,
 		0x45, 0x00, 0x00, 0x28, 0x00, 0x01, 0x00, 0x00, 0x40, 0x06, 0x00, 0x00,

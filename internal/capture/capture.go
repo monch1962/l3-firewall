@@ -329,9 +329,25 @@ func (w *Writer) rotateOnce() error {
 		return fmt.Errorf("creating pcap file %s: %w", fname, err)
 	}
 
-	// Write pcap header
+	// Write pcap header.
+	//
+	// R110: the link type must describe the bytes WriteBlock actually receives.
+	// The engine hands over *attr.Payload from NFQUEUE, which is the L3 packet
+	// (the same contract internal/packet.ParsePacket reads: raw[0]>>4 is the IP
+	// version) — there is no Ethernet header in front of it. Declaring
+	// LINKTYPE_ETHERNET made every capture file undecodable by its own
+	// declaration: a reader consumes the first 14 bytes of the IP header as an
+	// Ethernet header, so the IPv4/IPv6 layer is never found (gopacket records
+	// a decode error), the "destination MAC" is fabricated from IP header bytes
+	// and the "EtherType" is whatever the source address contains. The package
+	// exists so a blocked attack can be reconstructed, so a capture that no
+	// standard tool can read — and that a naive one MISATTRIBUTES — is the
+	// evidence-plane fail-open. LINKTYPE_RAW is exactly this shape: the reader
+	// dispatches on the version nibble, so one file carries both IPv4 and IPv6
+	// captures correctly (R89/R93/R109 hardened the file as an object; this is
+	// the content it was protecting).
 	fw := pcapgo.NewWriter(f)
-	if err := fw.WriteFileHeader(65535, layers.LinkTypeEthernet); err != nil {
+	if err := fw.WriteFileHeader(65535, layers.LinkTypeRaw); err != nil {
 		f.Close()
 		return fmt.Errorf("writing pcap header: %w", err)
 	}

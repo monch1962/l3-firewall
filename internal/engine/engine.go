@@ -27,6 +27,7 @@ import (
 	"github.com/monch1962/l3-firewall/internal/packet"
 	"github.com/monch1962/l3-firewall/internal/persist"
 	"github.com/monch1962/l3-firewall/internal/ratelimit"
+	"github.com/monch1962/l3-firewall/internal/redact"
 	"github.com/monch1962/l3-firewall/internal/threatintel"
 
 	"github.com/florianl/go-nfqueue"
@@ -128,6 +129,19 @@ type Engine struct {
 	// kept flooding.
 	pcapErrGate  errGate
 	auditErrGate errGate
+
+	// Recovered-panic reporting (R110). A panic in either recover site is
+	// deterministic for a given packet shape, so an unthrottled log line is a
+	// PER-PACKET line on the verdict goroutine — measured: 300 lines for 300
+	// blocked packets with a panicking writer, and one 1 MiB line when the
+	// panic value carries the buffer. R96.3/R107 closed the pcap and audit
+	// error logs and R98 bounded the syncer's panic value; these are the two
+	// engine sites the same rule had not reached. One gate per SITE, each keyed
+	// on its CONSTANT site text (R98: keying on the panic value would re-open
+	// the flood, because a value that varies per packet would look like a
+	// change every time).
+	panicHandlerGate errGate
+	panicEvalGate    errGate
 
 	// NFQUEUE lifecycle
 	lifecycleMu sync.RWMutex // guards ctx/cancel (Run vs Stop, R50)
@@ -447,7 +461,14 @@ func (e *Engine) evaluatePacket(pi *packet.PacketInfo, packetSize int) (result *
 			reason := fmt.Sprintf("internal error: %v", rec)
 			e.countBlocked(reason)
 			result = &opa.Result{Allowed: false, Reason: reason}
-			slog.Error("panic in evaluatePacket", "panic", fmt.Sprintf("%v", rec))
+			// R110: a deterministic panic is a PER-PACKET event, and the panic
+			// value is arbitrary (it can carry the buffer being processed), so
+			// this site gets the same two controls as the syncer's recover:
+			// bound the value, and throttle by the CONSTANT site key (R98).
+			if e.panicEvalGate.shouldLog("panic in evaluatePacket") {
+				slog.Error("panic in evaluatePacket",
+					"panic", redact.Truncate(fmt.Sprintf("%v", rec), maxPanicLogText))
+			}
 		}
 	}()
 
@@ -667,8 +688,14 @@ func (e *Engine) packetHandler(attr nfqueue.Attribute) (ret int) {
 			// packetsProcessed (double count) and packetsAllowed — reporting a
 			// DROP as allowed traffic in the very counters an operator watches
 			// for "the firewall is blocking" (R86.7).
-			slog.Error("panic recovered in packet handler",
-				"panic", fmt.Sprintf("%v", rec))
+			// R110: same contract as the evaluation site — a panic here is
+			// deterministic per packet shape (R10's modelled panicking writer),
+			// so one unbounded line per blocked packet is the R96.3/R107
+			// log-flood class on the verdict goroutine.
+			if e.panicHandlerGate.shouldLog("panic recovered in packet handler") {
+				slog.Error("panic recovered in packet handler",
+					"panic", redact.Truncate(fmt.Sprintf("%v", rec), maxPanicLogText))
+			}
 			ret = 1 // fail-closed: blocked packets stay blocked on panic
 		}
 	}()
@@ -768,6 +795,14 @@ func (e *Engine) handleQueuePacket(nf verdictSender, attr nfqueue.Attribute) int
 // logged (R96.3). Long enough that a sustained outage is one line per window in
 // an operator's log stream, short enough that the outage is never stale.
 const errLogInterval = 10 * time.Second
+
+// maxPanicLogText bounds a recovered panic value before it becomes a log
+// attribute (R110). A panic value is arbitrary — a library panic routinely
+// carries the buffer or document it was processing — and R98 established the
+// rule on the syncer's recover path while the engine's two sites echoed it
+// whole (measured: a 1 MiB panic value produced a 1,048,616-byte log line).
+// Matches the syncer's maxLogErrorText.
+const maxPanicLogText = 2048
 
 // errGate suppresses repeats of the same error TEXT for a window.
 //
