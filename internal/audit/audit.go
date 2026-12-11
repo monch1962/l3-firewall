@@ -99,12 +99,11 @@ type Config struct {
 
 // Logger writes structured JSON audit events to a rotating file.
 type Logger struct {
-	mu      sync.Mutex
-	file    *os.File
-	encoder *json.Encoder
-	cfg     Config
-	size    int64 // current file size in bytes
-	closed  bool
+	mu     sync.Mutex
+	file   *os.File
+	cfg    Config
+	size   int64 // current file size in bytes
+	closed bool
 
 	// Bounded rotation retry (R107). `size` is incremented even when a
 	// rotation fails, and only a SUCCESSFUL rotate/recover resets it, so any
@@ -186,7 +185,6 @@ func NewLogger(cfg Config) (*Logger, error) {
 
 	return &Logger{
 		file:          file,
-		encoder:       json.NewEncoder(file),
 		cfg:           cfg,
 		size:          fi.Size(),
 		retryInterval: rotateRetryInterval,
@@ -214,12 +212,29 @@ func (l *Logger) Log(e AuditEvent) error {
 		rotErr = l.rotateLocked()
 	}
 
-	// Encode and write the event
-	if err := l.encoder.Encode(e); err != nil {
+	// Encode and write the event.
+	//
+	// R111: the bytes that reach the file are the JSON encoding, so `l.size` is
+	// incremented by exactly those bytes. It used to be incremented by
+	// len(fmt.Sprintf("%+v\n", e)) — the struct printed with no field names —
+	// while json.Encoder wrote a longer document (every field name, and every
+	// value ESCAPED: a control byte costs 6 bytes as `\u0001`, `<`/`>`/`&` 6 as
+	// a Unicode escape, a quote or backslash 2). MaxSizeMB was therefore not
+	// the disk bound it documents: measured with a 1 KiB control-byte reason
+	// and MaxSizeMB=1, the live file reached 5,504,583 bytes before rotating
+	// (5.2x the cap), and the policy channel supplies the reason (R98 — 10 MB of
+	// attacker-controlled Rego). Measuring the bytes actually written is the
+	// R93/R96.2 rule: never count a different rendering of the value you store.
+	line, err := json.Marshal(e)
+	if err != nil {
 		return fmt.Errorf("encoding audit event: %w", err)
 	}
+	line = append(line, '\n') // one JSON object per line, as json.Encoder wrote it
+	if _, err := l.file.Write(line); err != nil {
+		return fmt.Errorf("writing audit event: %w", err)
+	}
 
-	l.size += int64(len(fmt.Sprintf("%+v\n", e))) // rough estimate
+	l.size += int64(len(line))
 	return rotErr
 }
 
@@ -300,7 +315,6 @@ func (l *Logger) recoverLocked(cause error) error {
 		return fmt.Errorf("%w (re-opening the audit trail also failed, so audit logging is disabled until restart: %v)", cause, err)
 	}
 	l.file = f
-	l.encoder = json.NewEncoder(f)
 	l.size = 0
 	slog.Warn("audit log rotation failed — continuing to append to the live log (evidence kept, retention degraded)",
 		"path", l.cfg.Path, "error", cause)
@@ -385,7 +399,6 @@ func (l *Logger) rotateOnceLocked() error {
 	}
 
 	l.file = file
-	l.encoder = json.NewEncoder(file)
 	l.size = 0
 
 	// Cleanup old backups (keep only MaxBackups most recent)

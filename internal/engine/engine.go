@@ -307,6 +307,31 @@ func blockStatKey(reason string) string {
 	return strings.TrimSpace(b.String())
 }
 
+// boundReason clamps a reason to maxReasonLength BYTES at the one place a
+// policy-supplied value enters the engine (R111).
+//
+// The cap existed, but only on the enforcing branch: it was applied to
+// result.Reason just before the block was counted, so the audit-only sibling
+// in the same function handed the policy's reason to slog and to the audit
+// trail unbounded — measured at 1,048,659 bytes in the log line and
+// 1,048,796 bytes in the audit record for a 1 MiB policy reason, per would-be
+// block, on the verdict goroutine. The policy channel accepts 10 MB of
+// attacker-controlled Rego (R98), so "the policy author decides how much text
+// each packet writes" is an attacker-controlled write amplification on the
+// evidence plane.
+//
+// Applying it HERE — once, when the evaluation result arrives — means every
+// consumer (counters, metrics label, recentBlocks, slog, audit, the returned
+// Result) inherits the bound, and no future branch can forget it. recordBlock
+// keeps its own cap as defence in depth for callers that build a reason
+// themselves.
+func boundReason(reason string) string {
+	if len(reason) > maxReasonLength {
+		return reason[:maxReasonLength]
+	}
+	return reason
+}
+
 // recordBlock appends a block log entry and increments the per-reason counter.
 // Long reason strings are truncated to maxReasonLength to prevent memory bloat.
 func (e *Engine) recordBlock(pi *packet.PacketInfo, reason, traceID string) {
@@ -314,9 +339,7 @@ func (e *Engine) recordBlock(pi *packet.PacketInfo, reason, traceID string) {
 	defer e.recentMu.Unlock()
 
 	// Truncate long reason strings
-	if len(reason) > maxReasonLength {
-		reason = reason[:maxReasonLength]
-	}
+	reason = boundReason(reason)
 
 	entry := BlockLogEntry{
 		Timestamp:  time.Now(),
@@ -637,7 +660,7 @@ func (e *Engine) evaluatePacket(pi *packet.PacketInfo, packetSize int) (result *
 		// where no decision was ever submitted. Allowing on an eval error
 		// meant any policy defect (or a malicious hot-reloaded policy) turned
 		// the firewall into allow-all for packets an attacker could craft.
-		reason := fmt.Sprintf("OPA error: %v — blocked for safety", err)
+		reason := boundReason(fmt.Sprintf("OPA error: %v — blocked for safety", err))
 		e.countBlocked(reason)
 		slog.Warn("blocked", "reason", reason, "src", pi.SrcIP, "dst", pi.DstIP,
 			"protocol", pi.Protocol, "port", pi.DstPort, "trace_id", tid)
@@ -646,6 +669,15 @@ func (e *Engine) evaluatePacket(pi *packet.PacketInfo, packetSize int) (result *
 		e.fireAlert(alert.AlertOPAError, reason)
 		return &opa.Result{Allowed: false, Reason: reason}
 	}
+
+	// R111: bound the policy-supplied reason ONCE, on arrival, so EVERY
+	// consumer inherits the cap — the returned Result, the atomic counter and
+	// its metrics label, recentBlocks, the per-packet log line and the audit
+	// record. The cap used to be applied only on the enforcing branch below,
+	// which left the audit-only sibling writing the reason unbounded (measured:
+	// a 1 MiB policy reason → a 1,048,796-byte audit record and a
+	// 1,048,659-byte log line per would-be block).
+	result.Reason = boundReason(result.Reason)
 
 	// 6. Audit-only mode overrides blocks (but still logs them)
 	if !result.Allowed && e.auditOnly {
@@ -657,14 +689,13 @@ func (e *Engine) evaluatePacket(pi *packet.PacketInfo, packetSize int) (result *
 		return &opa.Result{Allowed: true}
 	}
 
+	// record the packet's own verdict; the reason was already bounded on arrival
+	// (R111), so the aggregate key, the log line and the audit record all carry
+	// the same text.
 	if result.Allowed {
 		e.countAllowed(pi.Protocol)
 		e.logAudit("packet_allow", tid, pi, "")
 	} else {
-		// Truncate long reason strings
-		if len(result.Reason) > maxReasonLength {
-			result.Reason = result.Reason[:maxReasonLength]
-		}
 		e.countBlocked(result.Reason)
 		slog.Warn("blocked", "reason", result.Reason, "src", pi.SrcIP, "dst", pi.DstIP,
 			"protocol", pi.Protocol, "port", pi.DstPort, "trace_id", tid)
@@ -707,9 +738,19 @@ func (e *Engine) packetHandler(attr nfqueue.Attribute) (ret int) {
 		// left this nil-payload branch returning 0 (NF_ACCEPT): an
 		// uninspectable packet silently passed every policy layer (R49 —
 		// nil-payload fail-open sibling).
+		//
+		// R111: the drop is recorded like every other block — trace id, audit
+		// event and a recentBlocks entry. Nothing is captured (there are no
+		// bytes), but "we dropped a packet and have no record of it" is the
+		// evidence-plane fail-open R110 documented on the pcap content: the
+		// attacker chooses which of his packets leave a trace.
+		reason := "nil payload — nothing to inspect"
+		tid := newTraceID()
 		e.countProcessed("")
-		e.countBlocked("nil payload — nothing to inspect")
-		slog.Warn("packet with nil payload dropped (fail-closed): nothing to inspect")
+		e.countBlocked(reason)
+		slog.Warn("packet with nil payload dropped (fail-closed): nothing to inspect", "trace_id", tid)
+		e.recordBlock(&packet.PacketInfo{}, reason, tid)
+		e.logAudit("packet_block", tid, &packet.PacketInfo{}, reason)
 		return 1
 	}
 
@@ -720,9 +761,28 @@ func (e *Engine) packetHandler(attr nfqueue.Attribute) (ret int) {
 		// fail-closed (ret=1) but parse errors still returned 0 (NF_ACCEPT),
 		// silently bypassing every policy layer for malformed/truncated
 		// packets (R40.3).
+		//
+		// R111: this is the cheapest packet an attacker can send, and it is
+		// exactly the shape of every crafted-packet attack this project has
+		// hardened (IPv6 extension headers R79, IPv4 fragments R80, AH R92,
+		// carriers R102/R104). It used to leave NO forensic artifact — no
+		// pcap record, no audit event, no /admin/blocks entry — so the one
+		// traffic class an operator most needs to reconstruct was the one the
+		// evidence plane skipped. The payload IS captured here (the bytes are
+		// on the wire, and pcap decodes them regardless of whether the
+		// firewall's parser understood them), the audit record carries the
+		// size, and the reason is the same constant the counter uses.
+		reason := "unparseable packet — dropped"
+		tid := newTraceID()
+		pi := &packet.PacketInfo{PacketSize: len(*attr.Payload)}
 		e.countProcessed("")
-		e.countBlocked("unparseable packet — dropped")
-		slog.Warn("unparseable packet dropped (fail-closed)", "error", err)
+		e.countBlocked(reason)
+		slog.Warn("unparseable packet dropped (fail-closed)",
+			"error", redact.Truncate(err.Error(), maxPanicLogText),
+			"packet_size", len(*attr.Payload), "trace_id", tid)
+		e.captureBlocked(*attr.Payload)
+		e.recordBlock(pi, reason, tid)
+		e.logAudit("packet_block", tid, pi, reason)
 		return 1
 	}
 
@@ -731,14 +791,26 @@ func (e *Engine) packetHandler(attr nfqueue.Attribute) (ret int) {
 		return 0
 	}
 	// Capture blocked packet to pcap if enabled
-	if e.pcapWriter != nil {
-		if err := e.pcapWriter.WriteBlock(*attr.Payload); err != nil {
-			e.logPcapWriteError(err)
-		} else {
-			e.clearPcapWriteError()
-		}
-	}
+	e.captureBlocked(*attr.Payload)
 	return 1
+}
+
+// captureBlocked writes a blocked packet to the pcap evidence plane and reports
+// a persistent failure through the shared per-text gate (R96.3).
+//
+// One implementation for every block path (R111): the evaluated block and the
+// two uninspectable drops. Before this, the pcap write lived inline on the
+// evaluated path only, so "which blocked packets are captured" depended on
+// which branch dropped them.
+func (e *Engine) captureBlocked(raw []byte) {
+	if e.pcapWriter == nil {
+		return
+	}
+	if err := e.pcapWriter.WriteBlock(raw); err != nil {
+		e.logPcapWriteError(err)
+		return
+	}
+	e.clearPcapWriteError()
 }
 
 // verdictSender is the minimal kernel-verdict surface the queue hook
